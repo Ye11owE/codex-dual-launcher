@@ -1,0 +1,28 @@
+# Codex Dual Launcher for Windows
+
+[中文说明](../README.md) · [Download source ZIP](https://github.com/Ye11owE/codex-dual-launcher/archive/refs/heads/main.zip)
+
+Use Cockpit Tools for a ChatGPT account and CC Switch for a third-party API on the same Windows PC. The launcher keeps separate configuration and desktop data directories and waits for the previous environment to exit. The UI is in Chinese.
+
+![Two launch options](launcher.png)
+
+> [!WARNING]
+> This unofficial preview edits application settings. Optional offline sync writes to private database formats. When resuming a conversation through another provider, earlier messages, code and tool output may be sent to it. Sync is off by default. Do not enable it if any local conversation must remain private to one environment.
+
+## Requirements
+
+Use Windows x64, Windows PowerShell, .NET Framework with WPF and the C# compiler, and x64 CPython 3.12 or 3.13. The launcher expects the Store package family `OpenAI.Codex_2p2nqsd0c76g0` with `app\ChatGPT.exe`. Both management tools must already be configured. Start with CC Switch using the default directory and a matching `custom` HTTPS direct provider with `experimental_bearer_token` that works without a ChatGPT login. Existing `.codex-relay` installations are intentionally left alone.
+
+## Setup
+
+1. Extract the ZIP to a permanent, writable folder. Run `install.cmd` to install pinned dependencies from PyPI, build the WPF executable and run a simulated UI check. Keep the folder together.
+2. Save your work and fully exit the desktop app, CLI and both managers, including tray icons. Privately back up `.codex`, `.cc-switch` and `.cockpit_tools` in your user directory, including any relocated data.
+3. Run `manage.cmd` and select **1** for a read-only preflight. Run it again and select **2**. Verify both executable paths before typing `YES`. Migration moves the active direct configuration into `.codex-relay`, including its API secret, and changes how the managers handle the two profiles. It leaves the existing automatic account switching policy unchanged.
+4. Run `CodexLauncher.exe`. Green uses `.codex` and blue uses `.codex-relay`. Check each with a harmless conversation. Never sign into ChatGPT in the blue environment. Option **5** creates a desktop shortcut.
+5. For optional sync, initialize both profiles with a test chat, exit all related apps and back up both profiles and `%LOCALAPPDATA%\CodexDualLauncher`. Select **3** and type `SYNC`. Each launch pulls eligible local conversations and project assignments into the selected profile. There is no per-chat filter. Option **4** pauses future copies. Avoid editing a conversation independently on both sides.
+
+Sync expects maximum migration versions 64 and 11 in `state_5.sqlite` and `thread_history_1.sqlite`, plus a compatible `.codex-global-state.sqlite`. Client updates can break compatibility. Preserve both profiles and the entire `HistorySync` directory on conflict or interruption. Do not erase pending markers. History copies and recovery files can contain plain text.
+
+To restore the original routing and affected manager settings, exit all related apps, back up the current state, select **6** and type `RESTORE`. This disables the launcher and retains the relay folder, backups and previously copied data. It does not undo sync. Never post credentials, raw configuration, databases or private logs in an issue. See [security guidance](../SECURITY.md).
+
+This community project is independent of OpenAI, Cockpit Tools and CC Switch.

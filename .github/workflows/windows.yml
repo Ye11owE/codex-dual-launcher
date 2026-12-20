@@ -1,0 +1,25 @@
+name: Windows checks
+on: [push, pull_request, workflow_dispatch]
+permissions:
+  contents: read
+jobs:
+  test:
+    strategy:
+      matrix:
+        python: ['3.12', '3.13']
+    runs-on: windows-2022
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Create environment
+        run: python -I -m venv .venv
+      - name: Build and check WPF launcher
+        shell: cmd
+        run: install.cmd --ci
+      - name: Test on synthetic profiles
+        run: .\.venv\Scripts\python.exe -I -B -X utf8 -m unittest discover -s . -p 'test_*.py' -v
