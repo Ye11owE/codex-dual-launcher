@@ -15,7 +15,7 @@ class HistoryTests(unittest.TestCase):
     def setUp(self):
         self.tmp=tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
-        root=Path(self.tmp.name)
+        root=Path(self.tmp.name).resolve(strict=True)
         self.a=root/'official';self.b=root/'relay';self.store=root/'sync'
         for home in (self.a,self.b):
             home.mkdir()

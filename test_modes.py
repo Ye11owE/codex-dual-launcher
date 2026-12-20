@@ -9,7 +9,7 @@ m=importlib.util.module_from_spec(spec);spec.loader.exec_module(m)
 class Tests(unittest.TestCase):
     def setUp(self):
         td=tempfile.TemporaryDirectory();self.addCleanup(td.cleanup)
-        h=Path(td.name);off=h/'.codex';relay=h/'.codex-relay';cc=h/'.cc-switch';cp=h/'cockpit'
+        h=Path(td.name).resolve(strict=True);off=h/'.codex';relay=h/'.codex-relay';cc=h/'.cc-switch';cp=h/'cockpit'
         for p in (off,cc,cp):p.mkdir()
         ctx=patch.multiple(m,HOME=h,RELAY=relay,OFF=off,UI=relay/'desktop-data',STATE=h/'state',SYNC_DIR=h/'state/HistorySync',CC=cc,CP=cp,
              OC=off/'config.toml',RC=relay/'config.toml',CSET=cc/'settings.json',PSET=cp/'config.json',running=lambda:set(),db_matches=lambda d:True)
