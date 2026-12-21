@@ -1,7 +1,7 @@
 import importlib.util
 from pathlib import Path
 import json, tempfile, unittest, tomllib
-from unittest.mock import patch
+from unittest.mock import patch,Mock
 
 APP=Path(__file__).resolve().parents[1]/'app'
 spec=importlib.util.spec_from_file_location('modes',APP/'modes.py')
@@ -9,11 +9,12 @@ m=importlib.util.module_from_spec(spec);spec.loader.exec_module(m)
 
 class Tests(unittest.TestCase):
     def setUp(self):
+        self.scan=m.inventory
         td=tempfile.TemporaryDirectory();self.addCleanup(td.cleanup)
         h=Path(td.name).resolve(strict=True);off=h/'.codex';relay=h/'.codex-relay';cc=h/'.cc-switch';cp=h/'cockpit'
         for p in (off,cc,cp):p.mkdir()
         ctx=patch.multiple(m,HOME=h,RELAY=relay,OFF=off,UI=relay/'desktop-data',STATE=h/'state',SYNC_DIR=h/'state/HistorySync',CC=cc,CP=cp,
-             OC=off/'config.toml',RC=relay/'config.toml',CSET=cc/'settings.json',PSET=cp/'config.json',running=lambda:set(),db_matches=lambda d:True)
+             OC=off/'config.toml',RC=relay/'config.toml',CSET=cc/'settings.json',PSET=cp/'config.json',inventory=lambda:{},db_matches=lambda d:True)
         ctx.start();self.addCleanup(ctx.stop)
         self.orig={'model_provider':'custom','model':'gpt-test','openai_base_url':'https://old.example',
           'model_catalog_json':str(off/m.CAT),'windows':{'sandbox':'elevated'},'mcp_servers':{'test':{'command':'private'}},
@@ -50,7 +51,7 @@ class Tests(unittest.TestCase):
         with patch.object(m,'running',side_effect=[set(),{'CC Switch'}]):
             self.assertRaises(m.Stop,m.set_history,False,lambda _:True)
         self.assertTrue(flag.is_file())
-        with patch.object(m,'running',return_value={'Cockpit Tools'}):
+        with patch.object(m,'inventory',return_value={1:'cockpit-tools.exe'}):
             self.assertTrue(m.panel_snapshot()['busy'])
             self.assertRaises(m.Stop,m.set_history,False,lambda _:self.fail())
 
@@ -80,43 +81,106 @@ class Tests(unittest.TestCase):
         self.assertFalse(m.readt(m.RC)['model_providers']['custom']['requires_openai_auth'])
         m.RC.write_text(m.RC.read_text().replace('requires_openai_auth = false','requires_openai_auth = true'))
         self.assertRaises(m.Stop,m.validate_relay)
+    def clients(self,processes,handles):
+        # Mutable fixtures allow a PID or a window to disappear between scans.
+        items={}
+        for pid,(mode,role) in processes.items():
+            desktop=role in ('desktop','helper')
+            name='chatgpt.exe' if desktop else 'codex.exe'
+            app=Path(m.os.environ['ProgramFiles'])/'WindowsApps/OpenAI.Codex_test__2p2nqsd0c76g0/app'
+            exe=app/name if desktop else app/'resources'/name
+            proc=Mock();proc.pid=pid;proc.exe.return_value=str(exe);proc.create_time.return_value=1234
+            proc.environ.return_value=m.child_env(mode)
+            flags={'server':['app-server'],'helper':['--type=renderer'],'aux':['--remote'],
+                   'desktop':['--user-data-dir='+str(m.UI)] if mode=='relay' else []}
+            proc.cmdline.return_value=[name,*flags[role]]
+            items[pid]=proc
+        def names():return {pid:Path(proc.exe.return_value).name for pid,proc in items.items()}
+        for ctx in [patch.object(m,'inventory',side_effect=names),patch.object(m,'main_windows',return_value=handles),
+                    patch.object(m.psutil,'Process',side_effect=items.__getitem__),
+                    patch.object(m.win32ts,'ProcessIdToSessionId',return_value=1)]:
+            ctx.start();self.addCleanup(ctx.stop)
+        return items
+
     def test_background_profile_conflict(self):
-        from unittest.mock import Mock
-        processes=[]
-        for mode in ('official','relay'):
-            for name in ('ChatGPT.exe','codex.exe'):
-                p=Mock();p.info={'name':name}
-                p.exe.return_value='C:/WindowsApps/OpenAI.Codex_test/app/'+name
-                p.environ.return_value=m.child_env(mode)
-                flags=['app-server'] if name=='codex.exe' else ['--user-data-dir='+str(m.UI)] if mode=='relay' else []
-                p.cmdline.return_value=[name,*flags];processes.append(p)
-        with patch.object(m.psutil,'process_iter',return_value=processes),patch.object(m,'running',return_value={'Codex / ChatGPT（含 CLI）'}):
-            self.assertEqual(m.panel_snapshot()['current'],'mixed')
-            self.assertEqual(m.verify('official'),'mismatch')
-            self.assertEqual(m.verify('relay'),'mismatch')
-            processes.pop();processes.pop()
-            self.assertEqual(m.current_profile(),'official')
-            processes.pop()
-            self.assertEqual(m.verify('official'),'waiting')
+        items=self.clients({1:('official','desktop'),2:('official','server'),3:('relay','desktop'),
+                            4:('relay','server'),5:('official','aux')},{3:333})
+        snap=m.panel_snapshot()
+        self.assertEqual(snap['current'],'mixed');self.assertFalse(snap['complete'])
+        self.assertEqual(snap['windows'],{'relay':{'pid':3,'hwnd':333,'born':1234000}})
+        self.assertIn('官方订阅仅后台',snap['activity']);self.assertIn('PID 5',snap['processes'])
+        for key in m.TITLES:
+            self.assertEqual(snap[key],'Codex');self.assertEqual(m.verify(key),'mismatch')
+        del items[1],items[2]
+        self.assertEqual(m.panel_snapshot()['current'],'mixed')
+        del items[5]
+        self.assertEqual(m.verify('relay'),'ok')
 
     def test_verify_window_server_pair(self):
-        from unittest.mock import Mock
-        app,server=Mock(),Mock()
-        for p,n in [(app,'ChatGPT.exe'),(server,'codex.exe')]:
-            p.info={'name':n}
-            p.name.return_value=n
-            p.exe.return_value='C:/WindowsApps/OpenAI.Codex_test/app/'+n
-            p.environ.return_value=m.child_env('relay')
-        server.cmdline.return_value=['codex.exe','app-server']
-        app.cmdline.return_value=['ChatGPT.exe','--user-data-dir='+str(m.UI)]
-        with patch.object(m.psutil,'process_iter',return_value=[app,server]):
-            self.assertEqual(m.verify('relay'),'ok')
-            self.assertEqual(m.verify('official'),'mismatch')
-            server.environ.return_value={}
-            self.assertEqual(m.verify('relay'),'mismatch')
-            server.environ.return_value=m.child_env('relay')
-            app.cmdline.return_value=['ChatGPT.exe','--user-data-dir='+str(m.OFF)]
-            self.assertEqual(m.verify('relay'),'mismatch')
+        items=self.clients({1:('relay','desktop'),2:('relay','server')},{1:111})
+        self.assertEqual(m.verify('relay'),'ok');self.assertEqual(m.verify('official'),'mismatch')
+        items[2].environ.return_value={};self.assertEqual(m.verify('relay'),'mismatch')
+        items[2].environ.return_value=m.child_env('relay')
+        items[1].cmdline.return_value=['ChatGPT.exe','--user-data-dir='+str(m.OFF)]
+        self.assertEqual(m.verify('relay'),'mismatch');self.assertFalse(m.panel_snapshot()['windows'])
+
+    def test_background_only_never_verifies(self):
+        items=self.clients({1:('official','desktop'),2:('official','server')},{})
+        self.assertEqual(m.verify('official'),'waiting');del items[1]
+        snap=m.panel_snapshot();self.assertTrue(snap['busy']);self.assertFalse(snap['windows'])
+        self.assertIn('后端服务',snap['processes']);self.assertEqual(m.verify('official'),'waiting')
+
+    def test_unreadable_or_disappearing_process(self):
+        items=self.clients({1:('official','desktop'),2:('official','server')},{1:111})
+        for exc in (m.psutil.AccessDenied(1),m.psutil.NoSuchProcess(1)):
+            items[1].environ.side_effect=exc
+            snap=m.panel_snapshot();self.assertFalse(snap['windows']);self.assertEqual(snap['current'],'unknown')
+            self.assertTrue(snap['busy']);self.assertIn('Codex',snap['relay'])
+            self.assertEqual(m.verify('official'),'waiting')
+
+    def test_window_selection_keeps_minimized_and_skips_owned_or_hidden(self):
+        def enum(visit,context):
+            for hwnd in (1,2,3,4,5):visit(hwnd,context)
+        with (patch.object(m.win32gui,'EnumWindows',side_effect=enum),
+              patch.object(m.win32process,'GetWindowThreadProcessId',return_value=(0,77)),
+              patch.object(m.win32gui,'IsWindowVisible',side_effect=lambda h:h!=1),
+              patch.object(m.win32gui,'GetWindow',side_effect=lambda h,k:100 if h==2 else 0),
+              patch.object(m.win32gui,'GetWindowLong',side_effect=lambda h,k:128 if h==3 else 0)):
+            self.assertEqual(m.main_windows({77}),{77:4})
+
+    def test_different_session_has_no_target(self):
+        self.clients({1:('official','desktop'),2:('official','server')},{1:111})
+        with patch.object(m.win32ts,'ProcessIdToSessionId',side_effect=[2,1]):
+            snap=m.panel_snapshot();self.assertFalse(snap['windows']);self.assertFalse(snap['complete'])
+
+    def test_window_per_environment(self):
+        self.clients({1:('official','desktop'),2:('relay','desktop')},{1:111,2:222})
+        snap=m.panel_snapshot();self.assertEqual(snap['windows']['official']['hwnd'],111)
+        self.assertEqual(snap['windows']['relay']['hwnd'],222);self.assertFalse(snap['complete'])
+
+    def test_cli_and_orphan_helper_are_busy(self):
+        items=self.clients({1:('official','helper'),2:('official','aux')},{1:111})
+        items[2].exe.return_value=str(m.HOME/'codex.exe')
+        items[2].cmdline.return_value=['codex.exe','--private=test-only']
+        snap=m.panel_snapshot();self.assertEqual(snap['current'],'unknown');self.assertIn('CLI',snap['processes'])
+        self.assertNotIn('test-only',str(snap));self.assertFalse(snap['windows'])
+        del items[2];snap=m.panel_snapshot();self.assertTrue(snap['busy']);self.assertEqual(snap['current'],'unknown')
+
+    def test_two_process_sources_and_failed_scan(self):
+        with (patch.object(m.win32ts,'WTSEnumerateProcesses',return_value=[(1,1,'ChatGPT.exe',None)]),
+              patch.object(m,'process_names',return_value={2:'codex.exe'}) as native):
+            self.assertEqual(self.scan(),{1:'chatgpt.exe',2:'codex.exe'})
+            native.side_effect=OSError();self.assertRaises(m.Stop,self.scan)
+
+    def test_new_client_before_or_after_sync(self):
+        m.prepare();m.first_run(False);m.SYNC_DIR.mkdir();(m.SYNC_DIR/'enabled').touch()
+        for scans in ([set(),{m.CLIENT}],[set(),set(),{m.CLIENT}]):
+            with (patch.object(m,'running',side_effect=scans),patch.object(m.time,'sleep'),
+                  patch.object(m,'MANAGERS',{'relay':m.RC}),patch.object(m,'sync_chats') as sync,
+                  patch.object(m.subprocess,'Popen') as manager,patch.object(m,'package') as start):
+                self.assertRaises(m.Stop,m.launch,'relay',lambda text:None)
+                self.assertEqual(sync.call_count,len(scans)-2);manager.assert_not_called();start.assert_not_called()
+
     def test_slow_start_and_wrong_login(self):
         m.prepare()
         with patch.object(m.time,'sleep'),patch.object(m,'verify',side_effect=['waiting']*60+['ok','ok']),patch.object(m,'login_state',return_value='ChatGPT'),patch.object(m,'box') as box:
@@ -131,7 +195,7 @@ class Tests(unittest.TestCase):
             self.assertIn('蓝色',box.call_args.args[0])
     def test_cc_inherits_relay(self):
         m.prepare();m.first_run(False)
-        with patch.object(m,'running',side_effect=[set(),set()]+[{'CC Switch'}]*4),patch.object(m,'MANAGERS',{'relay':m.RC}),patch.object(m.time,'sleep'),patch.object(m.subprocess,'Popen') as popen,patch.object(m,'package'),patch.object(m,'confirm_launch'):
+        with patch.object(m,'running',side_effect=[set()]*3+[{'CC Switch'}]*5),patch.object(m,'MANAGERS',{'relay':m.RC}),patch.object(m.time,'sleep'),patch.object(m.subprocess,'Popen') as popen,patch.object(m,'package'),patch.object(m,'confirm_launch'):
             m.launch('relay')
             self.assertEqual(popen.call_args.kwargs['env']['CODEX_HOME'],str(m.RELAY))
             self.assertTrue(m.readt(m.RC)['features']['prefer_mxc'])
@@ -205,7 +269,7 @@ class Tests(unittest.TestCase):
     def test_panel_snapshot(self):
         m.prepare();m.first_run(False)
         m.SYNC_DIR.mkdir();(m.SYNC_DIR/'enabled').touch()
-        with patch.object(m,'running',return_value={'Codex / ChatGPT（含 CLI）','CC Switch'}),patch.object(m,'current_profile',return_value='relay'):
+        with patch.object(m,'runtime_snapshot',return_value=({m.CLIENT,'CC Switch'},{'current':'relay'})):
             snap=m.panel_snapshot();self.assertEqual(snap['current'],'relay')
             self.assertEqual(snap['official'],'CC Switch、Codex');self.assertEqual(snap['relay'],'Codex')
             self.assertNotIn('test-only',json.dumps(snap));self.assertEqual(snap['sync'],'on')

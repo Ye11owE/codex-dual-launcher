@@ -17,6 +17,10 @@ import psutil
 import tomlkit
 import win32crypt
 import win32event
+import win32gui
+import win32process
+import win32ts
+import pywintypes
 
 ROOT = Path(__file__).resolve().parent
 HOME = Path.home()
@@ -102,14 +106,56 @@ def patch(path, fields):
         else: obj[k]=v
     if obj!=json.loads(before): put(path,encodej(obj),before)
 
+CLIENT='Codex / ChatGPT（含 CLI）'
+APP_NAMES={'codex.exe':CLIENT,'chatgpt.exe':CLIENT,
+           'cockpit-tools.exe':'Cockpit Tools','cc-switch.exe':'CC Switch'}
+SCAN_ERRORS=(psutil.Error,pywintypes.error,OSError,ValueError)
+
+
+def process_names():
+    # Toolhelp reads image names without opening every process or caching PIDs.
+    class Entry(ctypes.Structure):
+        _fields_=[('size',ctypes.c_ulong),('usage',ctypes.c_ulong),('pid',ctypes.c_ulong),
+                  ('heap',ctypes.c_size_t),('module',ctypes.c_ulong),('threads',ctypes.c_ulong),
+                  ('parent',ctypes.c_ulong),('priority',ctypes.c_long),('flags',ctypes.c_ulong),
+                  ('name',ctypes.c_wchar*260)]
+    kernel=ctypes.WinDLL('kernel32',use_last_error=True)
+    kernel.CreateToolhelp32Snapshot.restype=ctypes.c_void_p
+    handle=ctypes.c_void_p(kernel.CreateToolhelp32Snapshot(2,0))  # TH32CS_SNAPPROCESS
+    if handle.value==ctypes.c_void_p(-1).value:raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        row=Entry();row.size=ctypes.sizeof(row)
+        if not kernel.Process32FirstW(handle,ctypes.byref(row)):raise ctypes.WinError(ctypes.get_last_error())
+        result={}
+        while True:
+            name=row.name.lower()
+            if name in APP_NAMES:result[row.pid]=name
+            if not kernel.Process32NextW(handle,ctypes.byref(row)):break
+        if ctypes.get_last_error()!=18:raise ctypes.WinError(ctypes.get_last_error())  # ERROR_NO_MORE_FILES
+        return result
+    finally:kernel.CloseHandle(handle)
+
+
+def inventory():
+    # Keep the union, including processes disappearing between the two reads.
+    # WTS can see names unavailable through process handles. Never infer idle
+    # from an incomplete scan, even for the non-graphical launch paths.
+    try:
+        sessions=win32ts.WTSEnumerateProcesses()
+        check(sessions,'Windows 未返回进程列表，请刷新后重试。')
+        found={pid:name.lower() for _,pid,name,_ in sessions if (name or '').lower() in APP_NAMES}
+        found.update(process_names())
+        return found
+    except SCAN_ERRORS:
+        raise Stop('无法完整检查 Windows 进程，已暂停操作。请刷新重试。') from None
+
+
+def active_apps(processes):
+    return {APP_NAMES[name] for name in processes.values()}
+
+
 def running():
-    found=set()
-    for proc in psutil.process_iter(['name']):
-        name=(proc.info['name'] or '').lower()
-        if name in ('codex.exe','chatgpt.exe'): found.add('Codex / ChatGPT（含 CLI）')
-        if name=='cockpit-tools.exe': found.add('Cockpit Tools')
-        if name=='cc-switch.exe': found.add('CC Switch')
-    return found
+    return active_apps(inventory())
 
 def blockers(mode, active):
     allowed={'official':'Cockpit Tools','relay':'CC Switch'}.get(mode)
@@ -329,12 +375,13 @@ Invoke-CommandInDesktopPackage -PackageFamilyName $p.PackageFamilyName -AppId Ap
 
 
 def server_exe():
-    for p in psutil.process_iter(['name']):
-        if (p.info['name'] or '').lower()!='codex.exe':continue
+    for pid,name in inventory().items():
+        if name!='codex.exe':continue
         try:
+            p=psutil.Process(pid)
             exe=Path(p.exe())
             packages=Path(os.environ['ProgramFiles'])/'WindowsApps'
-            if (exe.parent.parent.parent.parent==packages
+            if (exe.name.lower()=='codex.exe' and exe.parent.parent.parent.parent==packages
                     and exe.parent.parent.parent.match('OpenAI.Codex_*__2p2nqsd0c76g0')
                     and exe.parent.name.lower()=='resources' and exe.parent.parent.name.lower()=='app'
                     and 'app-server' in p.cmdline()):
@@ -358,44 +405,91 @@ def login_state(mode):
     return '未确认'
 
 
-def runtime_profile():
-    # Inspect the app and server in the same pass. A background instance can
-    # use the default profile even when the only visible window is the relay.
-    profiles=set()
-    roles=set()
-    for p in psutil.process_iter(['name']):
-        name=(p.info['name'] or '').lower()
-        if name not in ('chatgpt.exe','codex.exe'):continue
+def main_windows(pids):
+    # EnumWindows is ordered by z-order. Minimized main windows are visible too.
+    result={}
+    def visit(hwnd,_):
         try:
-            if 'openai.codex_' not in p.exe().lower():continue
-            args=p.cmdline()
-            if any(x.startswith('--type=') for x in args):continue
-            if name=='codex.exe' and 'app-server' not in args:continue
-            env=p.environ()
-        except (psutil.NoSuchProcess,psutil.AccessDenied):continue
-        home=Path(env.get('CODEX_HOME') or OFF)
-        profile='relay' if home==RELAY else 'official' if home==OFF else 'unknown'
-        if name=='chatgpt.exe':
-            ui=env.get('CODEX_ELECTRON_USER_DATA_PATH')
-            paths=[Path(x.split('=',1)[1]) for x in args if x.startswith('--user-data-dir=')]
-            if profile=='relay' and (Path(ui or '.')!=UI or paths!=[UI]):profile='unknown'
-            if profile=='official' and (ui or UI in paths):profile='unknown'
-        profiles.add(profile)
-        roles.add(name)
-    if {'relay','official'} <= profiles:return 'mixed',False
-    if len(profiles)!=1:return 'unknown' if profiles else '',False
-    return profiles.pop(),len(roles)==2
+            pid=win32process.GetWindowThreadProcessId(hwnd)[1]
+            if (pid in pids and win32gui.IsWindowVisible(hwnd) and not win32gui.GetWindow(hwnd,4)
+                    and not win32gui.GetWindowLong(hwnd,-20) & 0x80):  # GW_OWNER, WS_EX_TOOLWINDOW
+                result.setdefault(pid,hwnd)
+        except pywintypes.error:pass  # Window closed during enumeration.
+        return True
+    try:win32gui.EnumWindows(visit,None)
+    except pywintypes.error:raise Stop('无法核对窗口，请稍后刷新。') from None
+    return result
 
 
-def current_profile():
-    profile,complete=runtime_profile()
-    return profile if complete or profile=='mixed' else 'unknown'
+def inspect_client(pid,name,hwnd):
+    proc=psutil.Process(pid)
+    exe=Path(proc.exe())
+    if exe.name.lower()!=name:raise ValueError('process changed')
+    args=proc.cmdline()
+    desktop=name=='chatgpt.exe'
+    app=exe.parent if desktop else exe.parent.parent
+    packaged=(app.name.lower()=='app' and app.parent.match('OpenAI.Codex_*__2p2nqsd0c76g0')
+              and app.parent.parent==Path(os.environ['ProgramFiles'])/'WindowsApps'
+              and (desktop or exe.parent.name.lower()=='resources'))
+    if desktop and packaged and any(x.startswith('--type=') for x in args):return None
+    role=('desktop' if desktop else 'server' if 'app-server' in args else 'aux') if packaged else 'other'
+    env=proc.environ()
+    home=Path(env.get('CODEX_HOME') or OFF)
+    key='relay' if home==RELAY else 'official' if home==OFF else 'unknown'
+    if not packaged:key='unknown'
+    if role=='desktop':
+        ui=env.get('CODEX_ELECTRON_USER_DATA_PATH')
+        paths=[Path(x.split('=',1)[1]) for x in args if x.startswith('--user-data-dir=')]
+        if '--user-data-dir' in args:key='unknown'
+        if key=='relay' and (Path(ui or '.')!=UI or paths!=[UI]):key='unknown'
+        if key=='official' and (ui or paths):key='unknown'
+    target=None
+    if role=='desktop' and hwnd and key in TITLES:
+        if win32ts.ProcessIdToSessionId(pid)==win32ts.ProcessIdToSessionId(os.getpid()):
+            target={'pid':pid,'hwnd':hwnd,'born':round(proc.create_time()*1000)}
+    if not proc.is_running():raise psutil.NoSuchProcess(pid)
+    return key,role,target
+
+
+def runtime_snapshot():
+    processes=inventory()
+    active=active_apps(processes)
+    clients={pid:n for pid,n in processes.items() if APP_NAMES[n]==CLIENT}
+    handles=main_windows(clients) if clients else {}
+    windows={};roles=set();profiles=set();rows=[];helpers=[]
+    labels={'server':'后端服务','desktop':'后台客户端','aux':'辅助进程 / CLI',
+            'other':'独立程序 / CLI','unreadable':'无法读取或正在退出'}
+    for pid,name in clients.items():
+        try:item=inspect_client(pid,name,handles.get(pid))
+        except SCAN_ERRORS:item=('unknown','unreadable',None)
+        if item is None:
+            helpers.append(pid);continue
+        key,role,target=item
+        roles.add(role);profiles.add(key)
+        if target:windows.setdefault(key,target)
+        label='可见窗口' if target else labels[role]
+        rows.append(f'{TITLES.get(key,"目录待确认")}  ·  {label}  ·  {name}  PID {pid}')
+    if helpers and not rows:
+        profiles.add('unknown')
+        rows.append('仅检测到客户端子进程  ·  PID '+', '.join(map(str,helpers)))
+    if {'official','relay'}<=profiles:current='mixed'
+    elif len(profiles)==1:current=next(iter(profiles))
+    else:current='unknown' if clients else ''
+    complete=current in windows and 'server' in roles and 'desktop' in roles
+    activity=[TITLES[k]+'有窗口' for k in windows]
+    activity.extend(TITLES[k]+'仅后台' for k in TITLES if k in profiles and k not in windows)
+    if 'unknown' in profiles:activity.append('有进程待确认')
+    if windows and 'server' not in roles:activity.append('后端待确认')
+    return active,{'current':current,'complete':complete,'windows':windows,
+                   'transient':'unreadable' in roles or not rows,
+                   'activity':'   ·   '.join(activity),'processes':'\n'.join(rows)}
 
 
 def verify(mode):
-    profile,complete=runtime_profile()
-    if profile and profile!=mode:return 'mismatch'
-    return 'ok' if complete else 'waiting'
+    _,snapshot=runtime_snapshot()
+    if snapshot['current']=='unknown' and snapshot['transient']:return 'waiting'
+    if snapshot['current'] and snapshot['current']!=mode:return 'mismatch'
+    return 'ok' if snapshot['complete'] else 'waiting'
 
 
 def confirm_launch(mode, progress=None):
@@ -508,6 +602,8 @@ def launch(mode, progress=None):
     if progress:
         check(not blockers(mode,running()),'运行状态已变化，请刷新后重新选择。')
     else:wait_clear(mode)
+    time.sleep(.45)
+    check(not blockers(mode,running()),'检测到进程重新启动，已暂停切换。')
     if mode=='official':validate_off(readt(OC))
     exe=manager_paths()[mode];check(exe.is_file(),'找不到对应的管理器，请检查安装路径。')
     if mode=='relay':validate_relay()
@@ -521,13 +617,17 @@ def launch(mode, progress=None):
                        '\n请退出客户端后重试。原始历史仍在各自目录。') from None
     manager='Cockpit Tools' if mode=='official' else 'CC Switch'
     if progress:progress('正在检查 '+manager+'…')
-    if manager not in running():
+    active=running()
+    check(not blockers(mode,active),'同步或检查期间出现新进程，未启动管理器或客户端。')
+    if manager not in active:
         subprocess.Popen([str(exe)],cwd=exe.parent,env=child_env(mode))
         time.sleep(2.5)
-    check(manager in running(), f'{manager} 未能启动，请检查后重试。')
-    if mode=='official' and 'Codex / ChatGPT（含 CLI）' in running():
+    active=running()
+    check(manager in active, f'{manager} 未能启动，请检查后重试。')
+    check(not (active-{manager,CLIENT}),'检测到其他管理器，已暂停启动。')
+    if mode=='official' and CLIENT in active:
         return confirm_launch(mode,progress)
-    check(not blockers(mode,running()),'客户端或其他管理器已启动；本次不重复启动。')
+    check(CLIENT not in active,'客户端已启动，本次不重复启动。')
     if mode=='relay':
         while True:
             try:
@@ -539,8 +639,8 @@ def launch(mode, progress=None):
                 if progress:raise
                 if box(str(exc)+'\n\n请在 CC Switch 修正后重试。',5|48)!=4:return
     else:validate_off(readt(OC))
-    check(not blockers(mode,running()),'其他实例已启动，已取消。')
     if progress:progress('正在打开 Codex…')
+    check(running()=={manager},'客户端或管理器状态发生变化，本次已取消。')
     package(mode)
     confirm_launch(mode,progress)
 
@@ -567,30 +667,28 @@ def status():
     except (OSError,ValueError):lines.append('未检测到可用的 Cockpit 配置。')
     if '中转配置与当前卡：正常' in lines and readt(RC).get('features',{}).get('prefer_mxc') is True:
         lines.append('蓝色 Windows 沙箱：已设置优先使用 MXC')
-    lines.append('运行中：'+('、'.join(sorted(running())) or '无'))
-    if 'Codex / ChatGPT（含 CLI）' in running():
-        mode=current_profile()
-        if mode=='mixed':
-            lines.insert(0,'检测到官方和中转目录的进程同时运行。请保存任务，完全退出 Codex 和后台进程，再从启动器选择一个环境。')
-        elif mode in TITLES:
-            lines.insert(0,'正在运行：'+TITLES[mode]+'  '+str(OFF if mode=='official' else RELAY))
-            lines.insert(1,'本地登录缓存：'+login_state(mode)+'（不验证远端授权或计费）')
-        else:lines.insert(0,'运行目录尚未确认，请暂缓发送消息。')
+    active,snapshot=runtime_snapshot()
+    lines.append('运行中：'+('、'.join(sorted(active)) or '无'))
+    mode=snapshot['current']
+    if mode:
+        lines[:0]=[snapshot['activity'],snapshot['processes'],'']
+        if snapshot['complete']:
+            lines.insert(0,'本地登录缓存：'+login_state(mode)+'（不验证远端授权或计费）')
+        else:
+            lines.insert(0,'两个目录均有进程。' if mode=='mixed' else '窗口和后端尚未全部确认。')
+            lines.insert(1,'请先保存任务，从托盘退出客户端并结束独立命令行任务，再切换环境。')
     return '\n'.join(lines)
 
 
 def panel_snapshot():
     guard()
-    active=running()
-    current=''
-    if 'Codex / ChatGPT（含 CLI）' in active:
-        current=current_profile()
+    active,snapshot=runtime_snapshot()
     sync='blocked' if (SYNC_DIR/'sync-pending.json').exists() else 'on' if (SYNC_DIR/'enabled').is_file() else 'off'
     last=''
     if sync=='on' and (SYNC_DIR/'history.json').is_file():
         record=readj(SYNC_DIR/'history.json')
         last=record['at'][:16]+'  ·  '+TITLES[record['target']]
-    result={'current':current,'sync':sync,'last':last,'ready':(STATE/'ready').is_file(),
+    result={**snapshot,'sync':sync,'last':last,'ready':(STATE/'ready').is_file(),
             'restored':(STATE/'restored').exists(),'busy':bool(active)}
     for key in TITLES:
         result[key]='、'.join('Codex' if n.startswith('Codex /') else n for n in blockers(key,active))

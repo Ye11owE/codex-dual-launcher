@@ -21,7 +21,13 @@ Use Windows x64, Windows PowerShell, .NET Framework with WPF and the C# compiler
 4. Run `CodexLauncher.exe`. Green uses `.codex` and blue uses `.codex-relay`. Check each with a harmless conversation. Never sign into ChatGPT in the blue environment. Option **5** creates a desktop shortcut.
 5. For optional sync, initialize both profiles with a test chat, exit all related apps and back up both profiles and `%LOCALAPPDATA%\CodexDualLauncher`. Open 工具 (Tools), refresh the status and choose 开启同步 (Enable sync), or select **3** in `manage.cmd` and type `SYNC`. Each launch pulls eligible local conversations and project assignments into the selected profile. There is no per-chat filter. Choose 暂停同步 (Pause sync) or menu option **4** to pause future copies. Avoid editing a conversation independently on both sides.
 
-The Tools page also opens the manual and management menu. F5 refreshes the status and Esc returns to the dashboard. If both profile directories are active, save your work and fully exit both apps and managers before switching. Keep the `app/` and `.venv/` folders beside the executable.
+The Tools page also opens the manual and management menu. F5 refreshes the status and Esc returns to the dashboard. Keep the `app/` and `.venv/` folders beside the executable.
+
+### Windows and background processes
+
+The dashboard and Tools page refresh every five seconds. An amber notice distinguishes visible or minimized windows from background clients, app servers and standalone CLI processes. Expand 查看进程 to see process IDs. The 任务管理器 button opens Windows Task Manager. Check the Details tab and save work before exiting apps normally, including tray icons and terminal sessions.
+
+返回 Codex rechecks the selected window and returns to it without launching or syncing, even if the other profile is active in the background. 等待启动 waits for two consecutive clear checks before proceeding. Cancel with Esc. If the target window appears during the wait, the launcher stops waiting. Failed scans block a new launch. Profile labels describe local directories only and do not verify the account or billing route.
 
 ![Tools and sync settings](tools.png)
 
