@@ -260,7 +260,7 @@ def first_run(auto):
     put(STATE/'ready',b'1',None)
 
 def restore():
-    guard();check(not running(),'请退出 Codex 和两个管理器。')
+    require_idle()
     check(statefile('cc').exists(),'没有已记录的迁移。')
     # Keep a fresh recovery point and leave relay files/sessions intact.
     save('before-restore-'+str(time.time_ns()),{'toml':OC.read_text('utf-8-sig'),
@@ -358,27 +358,44 @@ def login_state(mode):
     return '未确认'
 
 
-def verify(mode):
-    records=[]
+def runtime_profile():
+    # Inspect the app and server in the same pass. A background instance can
+    # use the default profile even when the only visible window is the relay.
+    profiles=set()
+    roles=set()
     for p in psutil.process_iter(['name']):
-        if (p.info['name'] or '').lower() not in ('chatgpt.exe','codex.exe'):continue
+        name=(p.info['name'] or '').lower()
+        if name not in ('chatgpt.exe','codex.exe'):continue
         try:
             if 'openai.codex_' not in p.exe().lower():continue
-            if any(x.startswith('--type=') for x in p.cmdline()):continue
-            env=p.environ();home=Path(env.get('CODEX_HOME') or OFF)
-            if p.name().lower()=='chatgpt.exe':
-                ok=home==(RELAY if mode=='relay' else OFF)
-                ui=env.get('CODEX_ELECTRON_USER_DATA_PATH')
-                ok=ok and (Path(ui or '.')==UI if mode=='relay' else not ui)
-                paths=[Path(x.split('=',1)[1]) for x in p.cmdline() if x.startswith('--user-data-dir=')]
-                if mode=='relay':ok=ok and paths==[UI]
-                elif UI in paths:ok=False
-                records.append(('app',ok))
-            elif 'app-server' in p.cmdline():
-                records.append(('server',home==(RELAY if mode=='relay' else OFF)))
+            args=p.cmdline()
+            if any(x.startswith('--type=') for x in args):continue
+            if name=='codex.exe' and 'app-server' not in args:continue
+            env=p.environ()
         except (psutil.NoSuchProcess,psutil.AccessDenied):continue
-    if not all(ok for _,ok in records):return 'mismatch'
-    return 'ok' if {k for k,_ in records}=={'app','server'} else 'waiting'
+        home=Path(env.get('CODEX_HOME') or OFF)
+        profile='relay' if home==RELAY else 'official' if home==OFF else 'unknown'
+        if name=='chatgpt.exe':
+            ui=env.get('CODEX_ELECTRON_USER_DATA_PATH')
+            paths=[Path(x.split('=',1)[1]) for x in args if x.startswith('--user-data-dir=')]
+            if profile=='relay' and (Path(ui or '.')!=UI or paths!=[UI]):profile='unknown'
+            if profile=='official' and (ui or UI in paths):profile='unknown'
+        profiles.add(profile)
+        roles.add(name)
+    if {'relay','official'} <= profiles:return 'mixed',False
+    if len(profiles)!=1:return 'unknown' if profiles else '',False
+    return profiles.pop(),len(roles)==2
+
+
+def current_profile():
+    profile,complete=runtime_profile()
+    return profile if complete or profile=='mixed' else 'unknown'
+
+
+def verify(mode):
+    profile,complete=runtime_profile()
+    if profile and profile!=mode:return 'mismatch'
+    return 'ok' if complete else 'waiting'
 
 
 def confirm_launch(mode, progress=None):
@@ -406,10 +423,63 @@ def confirm_launch(mode, progress=None):
 
 SYNC_DIR=STATE/'HistorySync'
 
-def sync_chats(mode):
+def require_idle():
+    guard()
+    check(not running(), '请先保存任务并完全退出 Codex、命令行、Cockpit Tools 和 CC Switch，包括系统托盘。')
+    check(not (STATE/'restored').exists(), '已恢复旧配置，请勿在原备份上再次迁移。')
+    check(not (SYNC_DIR/'sync-pending.json').exists(), '检测到未完成的历史同步，请先检查恢复记录。')
+
+
+def history_module():
     spec=importlib.util.spec_from_file_location('history_sync',ROOT/'history_sync.py')
     module=importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
+    return module
+
+
+def set_history(enable, confirm):
+    # Called under the operation mutex by both the dashboard and the menu.
+    flag = SYNC_DIR/'enabled'
+    paused = SYNC_DIR/'paused'
+    def validate():
+        require_idle()
+        check((STATE/'ready').is_file(), '请先完成迁移。')
+        safe_path(paused)
+        check(not (flag.exists() and paused.exists()), '检测到两种同步标记，请检查 HistorySync 目录。')
+        for marker in (flag, paused):
+            check(not marker.exists() or marker.is_file(), '同步标记异常，请检查 HistorySync 目录。')
+    validate()
+    if flag.is_file() == enable:
+        return False
+    if enable:
+        h = history_module()
+        for home in (OFF, RELAY):
+            for name in (h.STATE, h.HISTORY, h.DESKTOP):
+                safe_path(home/name)
+                check((home/name).is_file(), f'缺少 {name}。请在两个环境各创建一条测试会话，再退出。')
+        try:
+            h.check_versions(OFF, RELAY)
+        except h.HistoryError as exc:
+            raise Stop(str(exc)) from None
+        message = ('开启对话与项目同步？下次启动时会复制所有符合条件的本地对话、工具输出、文件片段和项目归属，写入目标数据库。'
+                   '\n\n通过中转续聊时，相关历史可能发送给第三方。请先备份两个环境，含有敏感对话时请取消。')
+    else:
+        message = '暂停同步？已复制的内容会保留。暂停期间请勿在两边分别续写同一条对话。'
+    if not confirm(message):
+        return False
+    validate()
+    check(flag.is_file() != enable, '同步状态已变化，请刷新后重试。')
+    if not enable:
+        flag.rename(paused)
+    elif paused.exists():
+        paused.rename(flag)
+    else:
+        put(flag, b'1', None)
+    return True
+
+
+def sync_chats(mode):
+    module = history_module()
     source,dest=(OFF,RELAY) if mode=='relay' else (RELAY,OFF)
     target=readt(dest/'config.toml')
     try:
@@ -477,14 +547,15 @@ def launch(mode, progress=None):
 
 def status():
     guard();lines=[]
-    if (SYNC_DIR/'enabled').is_file():
-        if (SYNC_DIR/'sync-pending.json').exists():
-            lines.append('历史同步：上次同步中断，请先检查恢复记录。')
-        elif (SYNC_DIR/'history.json').is_file():
-            item=readj(SYNC_DIR/'history.json')
-            lines.append('切换时双向同步：已开启。最近写入'+TITLES[item['target']]+' '+
-                         str(item['count'])+' 条主对话，'+item['at'])
-        else:lines.append('切换时双向同步：已开启，等待首次同步。')
+    if (SYNC_DIR/'sync-pending.json').exists():
+        lines.append('历史同步：上次同步中断，请先检查恢复记录。')
+    elif not (SYNC_DIR/'enabled').is_file():
+        lines.append('历史同步：已关闭。')
+    elif (SYNC_DIR/'history.json').is_file():
+        item=readj(SYNC_DIR/'history.json')
+        lines.append('切换时双向同步：已开启。最近写入'+TITLES[item['target']]+' '+
+                     str(item['count'])+' 条主对话，'+item['at'])
+    else:lines.append('切换时双向同步：已开启，等待首次同步。')
     for name,fn in [('CC Switch 目录',validate_cc),('中转配置与当前卡',validate_relay),('官方线路',lambda:validate_off(readt(OC)))]:
         if name=='官方线路' and not (STATE/'ready').exists() and not (STATE/'restored').exists():
             lines.append('默认目录：等待首次迁移，暂不能按官方直连判断');continue
@@ -498,8 +569,10 @@ def status():
         lines.append('蓝色 Windows 沙箱：已设置优先使用 MXC')
     lines.append('运行中：'+('、'.join(sorted(running())) or '无'))
     if 'Codex / ChatGPT（含 CLI）' in running():
-        mode=next((item for item in TITLES if verify(item)=='ok'),None)
-        if mode:
+        mode=current_profile()
+        if mode=='mixed':
+            lines.insert(0,'检测到官方和中转目录的进程同时运行。请保存任务，完全退出 Codex 和后台进程，再从启动器选择一个环境。')
+        elif mode in TITLES:
             lines.insert(0,'正在运行：'+TITLES[mode]+'  '+str(OFF if mode=='official' else RELAY))
             lines.insert(1,'本地登录缓存：'+login_state(mode)+'（不验证远端授权或计费）')
         else:lines.insert(0,'运行目录尚未确认，请暂缓发送消息。')
@@ -511,16 +584,14 @@ def panel_snapshot():
     active=running()
     current=''
     if 'Codex / ChatGPT（含 CLI）' in active:
-        current=next((k for k in TITLES if verify(k)=='ok'),'unknown')
-    sync='off'
+        current=current_profile()
+    sync='blocked' if (SYNC_DIR/'sync-pending.json').exists() else 'on' if (SYNC_DIR/'enabled').is_file() else 'off'
     last=''
-    if (SYNC_DIR/'sync-pending.json').exists():sync='blocked'
-    elif (SYNC_DIR/'enabled').is_file():
-        sync='on'
-        if (SYNC_DIR/'history.json').is_file():
-            record=readj(SYNC_DIR/'history.json')
-            last=record['at'][:16]+'  ·  '+TITLES[record['target']]
-    result={'current':current,'sync':sync,'last':last,'ready':(STATE/'ready').is_file(),'restored':(STATE/'restored').exists()}
+    if sync=='on' and (SYNC_DIR/'history.json').is_file():
+        record=readj(SYNC_DIR/'history.json')
+        last=record['at'][:16]+'  ·  '+TITLES[record['target']]
+    result={'current':current,'sync':sync,'last':last,'ready':(STATE/'ready').is_file(),
+            'restored':(STATE/'restored').exists(),'busy':bool(active)}
     for key in TITLES:
         result[key]='、'.join('Codex' if n.startswith('Codex /') else n for n in blockers(key,active))
     return result
@@ -551,6 +622,9 @@ def main():
             wait_clear('setup')
             if box('恢复迁移前的线路、CC Switch 目录和修改过的 Cockpit 设置？\n将回到原来的共用配置，可能再次发生覆盖。不会删除中转文件或聊天。',4|48|256)==6:
                 restore();box('已回退，双环境入口停用。中转资料和加密备份保留。')
+        elif mode in ('panel-sync-on','panel-sync-off'):
+            set_history(mode=='panel-sync-on', lambda prompt: box(prompt,4|48|256)==6)
+            print(json.dumps(panel_snapshot()),flush=True)
         elif mode in ('panel-official','panel-relay'):
             check((STATE/'ready').is_file(),'双环境尚未完成首次设置，请运行 manage.cmd。')
             launch(mode[6:],report)
@@ -563,7 +637,7 @@ if __name__=='__main__':
     try:main()
     except Exception as exc:
         text=str(exc) if isinstance(exc,Stop) else ('操作未完成：'+type(exc).__name__+'。请检查文件权限、应用版本及配置；不会显示密钥或原始错误。')
-        if len(sys.argv)==2 and sys.argv[1] in ('panel','details','panel-official','panel-relay'):
+        if len(sys.argv)==2 and sys.argv[1] in ('panel','details','panel-official','panel-relay','panel-sync-on','panel-sync-off'):
             print(json.dumps({'error':text}),flush=True)
         elif sys.stderr:print(text,file=sys.stderr)
         else:box(text,16)

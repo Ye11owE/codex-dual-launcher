@@ -6,5 +6,5 @@ if not exist ".venv\Scripts\python.exe" (
   pause
   exit /b 1
 )
-".venv\Scripts\python.exe" -I -B -X utf8 configure.py
+".venv\Scripts\python.exe" -I -B -X utf8 app\configure.py
 pause

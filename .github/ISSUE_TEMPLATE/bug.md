@@ -3,7 +3,7 @@ name: 问题反馈
 about: 描述安装、启动、切换或同步问题
 ---
 
-请先阅读 SECURITY.md。请勿粘贴令牌、邮箱、完整路径、服务地址、聊天内容或数据库。
+请先阅读 `.github/SECURITY.md`。请勿粘贴令牌、邮箱、完整路径、服务地址、聊天内容或数据库。
 
 - Windows 与 Python 版本
 - 启动器、桌面客户端、Cockpit Tools、CC Switch 版本

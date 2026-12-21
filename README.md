@@ -2,7 +2,7 @@
 
 在一个窗口选择 **Cockpit Tools 管理的 ChatGPT 账号** 或 **CC Switch 管理的第三方 API**。两边分别保存登录和线路配置。需要跨环境续聊时，可以选择在切换前同步本地对话和项目分组。
 
-[下载源码 ZIP](https://github.com/Ye11owE/codex-dual-launcher/archive/refs/heads/main.zip) · [首次设置](#首次设置) · [恢复与排错](#恢复与排错) · [隐私与安全](SECURITY.md) · [English](docs/README.en.md)
+[下载源码 ZIP](https://github.com/Ye11owE/codex-dual-launcher/archive/refs/heads/main.zip) · [首次设置](#首次设置) · [恢复与排错](#恢复与排错) · [隐私与安全](.github/SECURITY.md) · [English](docs/README.en.md)
 
 ![启动器提供官方订阅和第三方中转两个入口，下方显示同步状态](docs/launcher.png)
 
@@ -21,7 +21,7 @@
 
 ## 首次设置
 
-1. 将源码 ZIP 完整解压到自己有写入权限的固定目录。双击 `install.cmd`，等待提示 `Build OK`。脚本从 PyPI 安装固定版本的依赖，在本地生成 `.venv`、图标和 `CodexLauncher.exe`，并运行界面自检。此步不会迁移配置。请保留整个目录。
+1. 将源码 ZIP 完整解压到自己有写入权限的固定目录。双击 `install.cmd`，等待提示 `Build OK`。脚本从 PyPI 安装固定版本的依赖，在本地生成 `.venv` 和 `CodexLauncher.exe`，并运行界面自检。此步不会迁移配置。请保留整个目录。
 2. 保存任务，完全退出 Codex、ChatGPT、独立 CLI、Cockpit Tools 和 CC Switch。检查系统托盘。把用户目录下的 `.codex`、`.cc-switch`、`.cockpit_tools` 及其实际数据目录备份到安全位置。
 3. 双击 `manage.cmd`，选 **1** 做只读预检。通过后再次运行，选 **2**，核对两个程序的完整路径并输入 `YES` 执行迁移。每次运行菜单只执行一项操作。
 4. 双击 `CodexLauncher.exe`，先分别试用两边。点「详细检查」确认运行目录和线路，先用不含敏感内容的测试对话验证。需要桌面入口时运行 `manage.cmd` 选 **5**。
@@ -39,9 +39,15 @@
 
 ![从第三方中转切回官方订阅时，界面提示退出哪些程序，并可取消等待](docs/switch.png)
 
+### 工具与同步设置
+
+点右上角「工具」可查看同步状态、暂停或开启同步、打开使用说明和管理菜单。按 F5 刷新，按 Esc 返回。打开管理菜单不会自动迁移或恢复配置。
+
+![工具页中的同步开关、使用说明和管理菜单](docs/tools.png)
+
 ### 可选的对话与项目同步
 
-在两边各建一条测试对话并完全退出，备份两个环境和 `%LOCALAPPDATA%\CodexDualLauncher`。运行 `manage.cmd` 选 **3**，确认可以将相关历史交给另一环境后输入 `SYNC`。同步包含所有符合条件的本地会话，**无法逐条选择**。选 **4** 可暂停，已经复制的内容仍留在目标目录。
+在两边各建一条测试对话并完全退出，备份两个环境和 `%LOCALAPPDATA%\CodexDualLauncher`。打开「工具」，点「刷新状态」后选择「开启同步」，仔细阅读提示并确认。也可以运行 `manage.cmd` 选 **3**，输入 `SYNC`。同步包含所有符合条件的本地会话，**无法逐条选择**。在工具页点「暂停同步」或在管理菜单选 **4** 可暂停，已经复制的内容仍留在目标目录。
 
 - 启动时从另一边拉取本地对话、分页数据、归档状态和本地项目归属。项目文件仍在原位置。先后启动两边才能完成两个方向的更新。
 - 同步不复制 `auth.json`、管理器账号库、整份配置、插件或应用缓存。对话正文和工具输出不会自动脱敏。已删除的历史不会自动联动删除，避免在两侧分别续写同一条对话。
@@ -51,6 +57,7 @@
 
 | 现象 | 处理方法 |
 | --- | --- |
+| 两个目录均有进程 | 即使只看到一个窗口，也可能有其他后台进程。请保存任务，完全退出客户端和管理器，刷新后再从启动器选择一个环境。 |
 | 绿色入口提示登录 | 退出客户端，在 Cockpit 中选择或重新授权官方账号。状态检查只能确认本机登录缓存。 |
 | 蓝色出现官方账号、提示登录或线路不符 | 暂停发消息，避免在蓝色窗口登录。退出后核对 CC Switch 直连卡和配置目录，确认无误后再启动。遇到 `auth.json` 警告请先查明来源。 |
 | 蓝色反复提示 Windows 设置 | 兼容配置下启动器会优先选择 MXC，并尊重显式设置和策略限制。若系统仍报错，请停止使用该环境并检查系统支持情况，不要关闭保护措施。 |
@@ -68,9 +75,11 @@
 
 ```powershell
 .\install.cmd --ci
-.\.venv\Scripts\python.exe -I -B -X utf8 -m unittest discover -s . -p 'test_*.py' -v
+.\.venv\Scripts\python.exe -I -B -X utf8 -m unittest discover -s tests -p 'test_*.py' -v
 ```
 
-`Launcher.cs` 和 `Launcher.xaml` 实现界面。`configure.py` 处理首次设置和恢复，`modes.py` 核对线路及运行状态，`package.py` 启动桌面应用，`history_sync.py` 负责离线同步。提交问题前请阅读[安全说明](SECURITY.md)。
+程序文件集中在 `app/`，测试放在 `tests/`，截图和英文说明放在 `docs/`。请保留主程序旁的 `app/` 和 `.venv/`。
+
+`Launcher.cs` 和 `Launcher.xaml` 实现界面。`configure.py` 处理首次设置和恢复，`modes.py` 核对线路及运行状态，`package.py` 启动桌面应用，`history_sync.py` 负责离线同步。提交问题前请阅读[安全说明](.github/SECURITY.md)。
 
 本项目由社区独立开发，与 OpenAI、Cockpit Tools 和 CC Switch 无官方关联。请遵守所用服务和组织的数据处理要求。

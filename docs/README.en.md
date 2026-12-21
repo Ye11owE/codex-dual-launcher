@@ -19,10 +19,14 @@ Use Windows x64, Windows PowerShell, .NET Framework with WPF and the C# compiler
 2. Save your work and fully exit the desktop app, CLI and both managers, including tray icons. Privately back up `.codex`, `.cc-switch` and `.cockpit_tools` in your user directory, including any relocated data.
 3. Run `manage.cmd` and select **1** for a read-only preflight. Run it again and select **2**. Verify both executable paths before typing `YES`. Migration moves the active direct configuration into `.codex-relay`, including its API secret, and changes how the managers handle the two profiles. It leaves the existing automatic account switching policy unchanged.
 4. Run `CodexLauncher.exe`. Green uses `.codex` and blue uses `.codex-relay`. Check each with a harmless conversation. Never sign into ChatGPT in the blue environment. Option **5** creates a desktop shortcut.
-5. For optional sync, initialize both profiles with a test chat, exit all related apps and back up both profiles and `%LOCALAPPDATA%\CodexDualLauncher`. Select **3** and type `SYNC`. Each launch pulls eligible local conversations and project assignments into the selected profile. There is no per-chat filter. Option **4** pauses future copies. Avoid editing a conversation independently on both sides.
+5. For optional sync, initialize both profiles with a test chat, exit all related apps and back up both profiles and `%LOCALAPPDATA%\CodexDualLauncher`. Open 工具 (Tools), refresh the status and choose 开启同步 (Enable sync), or select **3** in `manage.cmd` and type `SYNC`. Each launch pulls eligible local conversations and project assignments into the selected profile. There is no per-chat filter. Choose 暂停同步 (Pause sync) or menu option **4** to pause future copies. Avoid editing a conversation independently on both sides.
+
+The Tools page also opens the manual and management menu. F5 refreshes the status and Esc returns to the dashboard. If both profile directories are active, save your work and fully exit both apps and managers before switching. Keep the `app/` and `.venv/` folders beside the executable.
+
+![Tools and sync settings](tools.png)
 
 Sync expects maximum migration versions 64 and 11 in `state_5.sqlite` and `thread_history_1.sqlite`, plus a compatible `.codex-global-state.sqlite`. Client updates can break compatibility. Preserve both profiles and the entire `HistorySync` directory on conflict or interruption. Do not erase pending markers. History copies and recovery files can contain plain text.
 
-To restore the original routing and affected manager settings, exit all related apps, back up the current state, select **6** and type `RESTORE`. This disables the launcher and retains the relay folder, backups and previously copied data. It does not undo sync. Never post credentials, raw configuration, databases or private logs in an issue. See [security guidance](../SECURITY.md).
+To restore the original routing and affected manager settings, exit all related apps, back up the current state, select **6** and type `RESTORE`. This disables the launcher and retains the relay folder, backups and previously copied data. It does not undo sync. Never post credentials, raw configuration, databases or private logs in an issue. See [security guidance](../.github/SECURITY.md).
 
 This community project is independent of OpenAI, Cockpit Tools and CC Switch.

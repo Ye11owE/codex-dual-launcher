@@ -3,7 +3,8 @@ from pathlib import Path
 import json, tempfile, unittest, tomllib
 from unittest.mock import patch
 
-spec=importlib.util.spec_from_file_location('modes',Path(__file__).with_name('modes.py'))
+APP=Path(__file__).resolve().parents[1]/'app'
+spec=importlib.util.spec_from_file_location('modes',APP/'modes.py')
 m=importlib.util.module_from_spec(spec);spec.loader.exec_module(m)
 
 class Tests(unittest.TestCase):
@@ -24,6 +25,42 @@ class Tests(unittest.TestCase):
         with m.closing(m.sqlite3.connect(cp/'codex_accounts.sqlite')) as conn:
             conn.executescript("""create table summaries (source integer,account_id text,plan_type text);
                 insert into summaries values (0,'1','Plus'),(0,'2','team'),(1,'backup','pro'),(0,'other','api');""")
+    def test_pause_resume_without_extra_files(self):
+        m.prepare();m.first_run(False)
+        h=m.history_module()
+        for home in (m.OFF,m.RELAY):
+            (home/h.DESKTOP).touch()
+            for name,version in ((h.STATE,64),(h.HISTORY,11)):
+                with m.closing(m.sqlite3.connect(home/name)) as db:
+                    db.executescript(f'create table _sqlx_migrations(version integer);insert into _sqlx_migrations values({version});')
+        with patch.object(m.sys,'argv',['modes.py','panel-sync-on']), patch.object(m,'box',return_value=7), patch('builtins.print'):
+            m.main()
+        self.assertEqual(m.panel_snapshot()['sync'],'off')
+        for _ in range(2):
+            self.assertTrue(m.set_history(True,lambda _:True))
+            self.assertEqual(m.panel_snapshot()['sync'],'on')
+            self.assertFalse(m.set_history(False,lambda _:False))
+            self.assertTrue(m.set_history(False,lambda _:True))
+            self.assertEqual(m.panel_snapshot()['sync'],'off')
+        self.assertEqual([x.name for x in m.SYNC_DIR.iterdir()],['paused'])
+
+    def test_sync_change_rechecks_running_after_prompt(self):
+        m.prepare();m.first_run(False)
+        flag=m.SYNC_DIR/'enabled';m.put(flag,b'1',None)
+        with patch.object(m,'running',side_effect=[set(),{'CC Switch'}]):
+            self.assertRaises(m.Stop,m.set_history,False,lambda _:True)
+        self.assertTrue(flag.is_file())
+        with patch.object(m,'running',return_value={'Cockpit Tools'}):
+            self.assertTrue(m.panel_snapshot()['busy'])
+            self.assertRaises(m.Stop,m.set_history,False,lambda _:self.fail())
+
+    def test_pending_blocks_even_when_disabled(self):
+        m.prepare();m.first_run(False)
+        m.put(m.SYNC_DIR/'sync-pending.json',b'{}',None)
+        self.assertEqual(m.panel_snapshot()['sync'],'blocked')
+        self.assertRaises(m.Stop,m.set_history,True,lambda _:self.fail())
+        self.assertRaises(m.Stop,m.launch,'relay',lambda _:None)
+
     def test_stale_scope(self):
         m.prepare();m.first_run(True)
         self.assertIn('匹配 2 个',m.switch_status())
@@ -43,6 +80,25 @@ class Tests(unittest.TestCase):
         self.assertFalse(m.readt(m.RC)['model_providers']['custom']['requires_openai_auth'])
         m.RC.write_text(m.RC.read_text().replace('requires_openai_auth = false','requires_openai_auth = true'))
         self.assertRaises(m.Stop,m.validate_relay)
+    def test_background_profile_conflict(self):
+        from unittest.mock import Mock
+        processes=[]
+        for mode in ('official','relay'):
+            for name in ('ChatGPT.exe','codex.exe'):
+                p=Mock();p.info={'name':name}
+                p.exe.return_value='C:/WindowsApps/OpenAI.Codex_test/app/'+name
+                p.environ.return_value=m.child_env(mode)
+                flags=['app-server'] if name=='codex.exe' else ['--user-data-dir='+str(m.UI)] if mode=='relay' else []
+                p.cmdline.return_value=[name,*flags];processes.append(p)
+        with patch.object(m.psutil,'process_iter',return_value=processes),patch.object(m,'running',return_value={'Codex / ChatGPT（含 CLI）'}):
+            self.assertEqual(m.panel_snapshot()['current'],'mixed')
+            self.assertEqual(m.verify('official'),'mismatch')
+            self.assertEqual(m.verify('relay'),'mismatch')
+            processes.pop();processes.pop()
+            self.assertEqual(m.current_profile(),'official')
+            processes.pop()
+            self.assertEqual(m.verify('official'),'waiting')
+
     def test_verify_window_server_pair(self):
         from unittest.mock import Mock
         app,server=Mock(),Mock()
@@ -149,7 +205,7 @@ class Tests(unittest.TestCase):
     def test_panel_snapshot(self):
         m.prepare();m.first_run(False)
         m.SYNC_DIR.mkdir();(m.SYNC_DIR/'enabled').touch()
-        with patch.object(m,'running',return_value={'Codex / ChatGPT（含 CLI）','CC Switch'}),patch.object(m,'verify',side_effect=lambda x:'ok' if x=='relay' else 'mismatch'):
+        with patch.object(m,'running',return_value={'Codex / ChatGPT（含 CLI）','CC Switch'}),patch.object(m,'current_profile',return_value='relay'):
             snap=m.panel_snapshot();self.assertEqual(snap['current'],'relay')
             self.assertEqual(snap['official'],'CC Switch、Codex');self.assertEqual(snap['relay'],'Codex')
             self.assertNotIn('test-only',json.dumps(snap));self.assertEqual(snap['sync'],'on')
@@ -196,7 +252,7 @@ class Tests(unittest.TestCase):
         self.assertEqual(m.panel_snapshot()['sync'],'off')
 
     def test_sync_consent(self):
-        spec=importlib.util.spec_from_file_location('configure',Path(__file__).with_name('configure.py'))
+        spec=importlib.util.spec_from_file_location('configure',APP/'configure.py')
         config=importlib.util.module_from_spec(spec);spec.loader.exec_module(config)
         config.m=m
         m.prepare();m.first_run(False)
@@ -218,7 +274,7 @@ class Tests(unittest.TestCase):
             self.assertRaises(m.Stop,config.history,True)
 
     def test_setup_and_restore(self):
-        spec=importlib.util.spec_from_file_location('configure',Path(__file__).with_name('configure.py'))
+        spec=importlib.util.spec_from_file_location('configure',APP/'configure.py')
         config=importlib.util.module_from_spec(spec);spec.loader.exec_module(config)
         config.m=m
         (m.CC/'cc-switch.db').touch()

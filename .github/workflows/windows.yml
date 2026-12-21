@@ -22,4 +22,4 @@ jobs:
         shell: cmd
         run: install.cmd --ci
       - name: Test on synthetic profiles
-        run: .\.venv\Scripts\python.exe -I -B -X utf8 -m unittest discover -s . -p 'test_*.py' -v
+        run: .\.venv\Scripts\python.exe -I -B -X utf8 -m unittest discover -s tests -p 'test_*.py' -v

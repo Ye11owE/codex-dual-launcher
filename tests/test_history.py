@@ -1,7 +1,7 @@
 """Run with python -I -B test_history.py. Only synthetic content is written."""
 import sys
 from pathlib import Path
-sys.path.insert(0,str(Path(__file__).resolve().parent))
+sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'app'))
 import history_sync as hs
 import json
 import sqlite3
