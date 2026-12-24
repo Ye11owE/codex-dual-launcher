@@ -19,6 +19,7 @@ def start():
     if package_value('GetCurrentPackageFamilyName')!='OpenAI.Codex_2p2nqsd0c76g0':raise RuntimeError
     app=Path(package_value('GetCurrentPackagePath'))/'app'
     exe=app/'ChatGPT.exe'
+    if not exe.is_file():exe=app/'Codex.exe'
     if not exe.is_file():raise FileNotFoundError
     home=Path.home();relay=home/'.codex-relay';ui=relay/'desktop-data'
     env={k:v for k,v in os.environ.items() if not k.upper().startswith(('CODEX_','OPENAI_','CHATGPT_BASE_URL','MODE_'))}

@@ -148,9 +148,17 @@ class Tests(unittest.TestCase):
               patch.object(m.win32gui,'GetWindowLong',side_effect=lambda h,k:128 if h==3 else 0)):
             self.assertEqual(m.main_windows({77}),{77:4})
 
+    def test_taskbar_window_with_owner(self):
+        with (patch.object(m.win32gui,'EnumWindows',side_effect=lambda visit,ctx:visit(22,ctx)),
+              patch.object(m.win32process,'GetWindowThreadProcessId',return_value=(0,77)),
+              patch.object(m.win32gui,'IsWindowVisible',return_value=True),
+              patch.object(m.win32gui,'GetWindow',return_value=21),
+              patch.object(m.win32gui,'GetWindowLong',return_value=0x40000)):
+            self.assertEqual(m.main_windows({77}),{77:22})
+
     def test_different_session_has_no_target(self):
         self.clients({1:('official','desktop'),2:('official','server')},{1:111})
-        with patch.object(m.win32ts,'ProcessIdToSessionId',side_effect=[2,1]):
+        with patch.object(m.win32ts,'ProcessIdToSessionId',side_effect=lambda pid:2 if pid==1 else 1):
             snap=m.panel_snapshot();self.assertFalse(snap['windows']);self.assertFalse(snap['complete'])
 
     def test_window_per_environment(self):
@@ -315,43 +323,126 @@ class Tests(unittest.TestCase):
         m.first_run(False);self.assertTrue(m.panel_snapshot()['ready'])
         self.assertEqual(m.panel_snapshot()['sync'],'off')
 
-    def test_sync_consent(self):
+    def configuration(self):
         spec=importlib.util.spec_from_file_location('configure',APP/'configure.py')
-        config=importlib.util.module_from_spec(spec);spec.loader.exec_module(config)
-        config.m=m
-        m.prepare();m.first_run(False)
-        with patch('builtins.input',return_value='SYNC'):
-            self.assertRaises(m.Stop,config.history,True)
-        import history_sync as h
-        for home in (m.OFF,m.RELAY):
-            (home/h.DESKTOP).touch()
-            for filename,version in ((h.STATE,64),(h.HISTORY,11)):
-                with m.closing(m.sqlite3.connect(home/filename)) as db:
-                    db.executescript(f'create table _sqlx_migrations(version integer);insert into _sqlx_migrations values({version});')
-        with patch('builtins.input',return_value=''),patch('builtins.print'):
-            config.history(True);self.assertEqual(m.panel_snapshot()['sync'],'off')
-        with patch('builtins.input',return_value='SYNC'),patch('builtins.print'):
-            config.history(True);self.assertEqual(m.panel_snapshot()['sync'],'on')
-            config.history(False);self.assertEqual(m.panel_snapshot()['sync'],'off')
-            (m.SYNC_DIR/'sync-pending.json').touch()
-            self.assertEqual(m.panel_snapshot()['sync'],'blocked')
-            self.assertRaises(m.Stop,config.history,True)
+        cfg=importlib.util.module_from_spec(spec);spec.loader.exec_module(cfg)
+        cfg.m=m
+        return cfg
 
-    def test_setup_and_restore(self):
-        spec=importlib.util.spec_from_file_location('configure',APP/'configure.py')
-        config=importlib.util.module_from_spec(spec);spec.loader.exec_module(config)
-        config.m=m
+    def manager_data(self):
         (m.CC/'cc-switch.db').touch()
-        paths={}
+        data={'ready':False}
         for key,exe in m.MANAGERS.items():
-            item=m.HOME/exe.name; item.touch();paths[key]=str(item)
-        with patch.object(m,'powershell'),patch('builtins.print'),patch('builtins.input',side_effect=[*paths.values(),'no']):
-            config.configure();self.assertFalse(m.RELAY.exists());self.assertFalse(m.STATE.exists())
-        with patch.object(m,'powershell'),patch('builtins.print'),patch('builtins.input',side_effect=[*paths.values(),'YES']):
-            config.configure();m.validate_relay();m.validate_off(m.readt(m.OC))
-            self.assertEqual(m.manager_paths()['relay'],Path(paths['relay']))
+            item=m.HOME/'自定义 目录'/exe.name;item.parent.mkdir(exist_ok=True)
+            item.touch();data[key]=str(item)
+        return data
+
+    def test_ui_preflight_migrate_edit_restore(self):
+        cfg=self.configuration()
+        data=self.manager_data()
+        with patch.object(m,'powershell'):
+            self.assertTrue(cfg.handle('check',data)['checked'])
+            self.assertRaises(m.Stop,cfg.handle,'apply',data)
+            self.assertFalse(m.RELAY.exists());self.assertFalse(m.STATE.exists())
+            data['confirm']=True
+            self.assertTrue(cfg.handle('apply',data)['done'])
+            m.validate_relay();m.validate_off(m.readt(m.OC))
+            self.assertEqual(m.manager_paths()['relay'],Path(data['relay']))
             self.assertFalse(m.readj(m.PSET)['codex_auto_switch_enabled'])
             self.assertFalse((m.SYNC_DIR/'enabled').exists())
-            m.restore();self.assertEqual(m.readt(m.OC),self.orig)
+            self.assertRaises(m.Stop,cfg.handle,'apply',data)  # stale screen
+            moved=m.HOME/'cc-switch.exe';moved.touch()
+            data.update(ready=True,relay=str(moved))
+            with patch.object(m,'prepare') as prepare:
+                cfg.handle('apply',data)
+                prepare.assert_not_called()
+            self.assertEqual(m.manager_paths()['relay'],moved)
+            self.assertRaises(m.Stop,cfg.handle,'restore',{})
+            cfg.handle('restore',{'confirm':True})
+            self.assertEqual(m.readt(m.OC),self.orig)
+
+    def test_discover_custom_locations_and_saved_priority(self):
+        cfg=self.configuration()
+        data=self.manager_data()
+        saved=m.HOME/'cc-switch.exe';saved.touch()
+        fake=Mock();fake.info={'name':'Cockpit-Tools.EXE'};fake.exe.return_value=data['official']
+        m.put(m.STATE/'managers.json',m.encodej({'official':'missing','relay':str(saved)}),None)
+        with (patch.object(m.psutil,'process_iter',return_value=[fake]),
+              patch.object(m,'LOCAL',m.HOME),
+              patch.object(cfg,'registered',return_value=[('relay',Path(data['relay'])),('relay',saved)]),
+              patch.object(cfg,'shortcuts',return_value=[('official',Path(data['official']))]),
+              patch.object(m.subprocess,'Popen') as start):
+            result=cfg.discover()
+            self.assertEqual(result['official'][0]['origin'],'运行中的程序')
+            self.assertEqual(result['relay'][0]['path'],str(saved))
+            self.assertEqual(result['relay'][1]['path'],data['relay'])
+            self.assertEqual(sum(v['path']==str(saved) for v in result['relay']),1)
+            start.assert_not_called()
+
+    def test_portable_manager_folder(self):
+        cfg=self.configuration()
+        root=m.HOME/'Apps'
+        folder=root/'CCSwitch'
+        folder.mkdir(parents=True)
+        portable=folder/'cc-switch.exe';portable.touch()
+        with (patch.object(m.psutil,'process_iter',return_value=[]),
+              patch.object(m,'LOCAL',m.HOME),
+              patch.object(cfg,'registered',return_value=[]),
+              patch.object(cfg,'shortcuts',return_value=[]),
+              patch.object(cfg,'fixed_roots',return_value=[root])):
+            result=cfg.discover()['relay']
+            self.assertIn({'origin':'本地磁盘','path':str(portable)},result)
+
+    def test_server_in_another_session(self):
+        self.clients({1:('official','desktop'),2:('official','server')},{1:111})
+        with patch.object(m.win32ts,'ProcessIdToSessionId',side_effect=lambda pid:2 if pid==2 else 1):
+            snap=m.panel_snapshot()
+            self.assertFalse(snap['complete']);self.assertFalse(snap['verified'])
+            self.assertIn('其他 Windows 会话',snap['processes'])
+
+    def test_setup_rejects_wrong_exe_or_busy(self):
+        cfg=self.configuration();data=self.manager_data()
+        for bad in ('cc-switch.exe',data['official'],r'\\remote\share\cc-switch.exe',''):
+            self.assertRaises(m.Stop,cfg.validate_paths,dict(data,relay=bad))
+        with patch.object(m,'powershell'):
+            cfg.handle('check',data)
+            with patch.object(m,'running',return_value={m.CLIENT}):
+                self.assertRaises(m.Stop,cfg.handle,'apply',dict(data,confirm=True))
+        self.assertFalse(m.RELAY.exists());self.assertFalse(m.STATE.exists())
+
+    def test_codex_desktop_name_alternate_volume(self):
+        items=self.clients({1:('relay','desktop'),2:('relay','server')},{1:111})
+        for pid,proc in items.items():
+            exe=Path(proc.exe.return_value)
+            proc.exe.return_value=str(Path('Z:/WindowsApps')/exe.relative_to(Path(m.os.environ['ProgramFiles'])/'WindowsApps').with_name('codex.exe'))
+        with patch.object(m,'registered_process',return_value=True):
+            self.assertEqual(m.verify('relay'),'ok')
+            self.assertEqual(m.server_exe(),Path(items[2].exe.return_value))
+        with patch.object(m,'registered_process',return_value=False):
+            self.assertFalse(m.panel_snapshot()['windows']);self.assertIsNone(m.server_exe())
+
+    def test_relay_separate_flags_and_case(self):
+        items=self.clients({1:('relay','desktop'),2:('relay','server')},{1:111})
+        items[1].cmdline.return_value=['chatgpt.exe','--user-data-dir',str(m.UI)]
+        items[1].environ.return_value={'Codex_Home':'\\\\?\\'+str(m.RELAY),'codex_electron_user_data_path':str(m.UI)}
+        self.assertEqual(m.verify('relay'),'ok')
+        items[1].cmdline.return_value.append('--user-data-dir='+str(m.OFF))
+        self.assertFalse(m.panel_snapshot()['windows'])
+        self.assertTrue(m.panel_snapshot()['visible'])
+
+    def test_visible_pair_and_unrelated_process(self):
+        items=self.clients({1:('official','desktop'),2:('official','server'),3:('official','aux')},{1:111})
+        items[1].cmdline.return_value=['chatgpt.exe','--user-data-dir='+str(Path(m.os.environ['APPDATA'])/'Codex')]
+        items[3].exe.return_value=str(m.HOME/'codex.exe')
+        snap=m.panel_snapshot()
+        self.assertTrue(snap['visible']);self.assertEqual(snap['paired'],['official'])
+        self.assertEqual(m.verify('official'),'ok')
+        items[3].cmdline.return_value=['codex.exe','app-server']
+        self.assertNotEqual(m.verify('official'),'ok')
+        items[3].cmdline.return_value=['codex.exe']
+        self.assertTrue(snap['busy']);self.assertIn('官方订阅运行中',snap['activity'])
+        self.assertIn('Codex',snap['relay'])
+        del items[2]
+        self.assertFalse(m.panel_snapshot()['paired'])
 
 if __name__=='__main__':unittest.main()

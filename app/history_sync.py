@@ -220,8 +220,8 @@ def projects(db):
         db.executemany('INSERT INTO main.project_roots(project_id,position,path) VALUES(?,?,?)',roots)
 
 def canonical(home,records,manifest,side):
-    # Older managers sometimes pointed a parent row at a child with the
-    # filename parentID_childID. Resolve only against the local turn index.
+    # Resolve the root independently. The original active tip is retained
+    # by pull_history and its paging chain is processed by plan_segments.
     multi=[r for r in records.values() if len(ID.findall(Path(r['rollout_path']).name))==2]
     if not multi:return
     catalog=files(home)
@@ -338,6 +338,162 @@ def plan(source,dest,src,dst,manifest,fromkey,tokey,omit):
         pending.append((tid,path,existing,rel,current,local,newcontent))
     return pending,page_only
 
+def active_chain(home,tid,tip,catalog,root):
+    # A retried turn can keep the public thread ID while its physical pages
+    # use the second UUID. Only follow the active path, never sibling retries.
+    chain={}
+    with closing(dbopen(home/HISTORY)) as db:
+        while True:
+            checkpath(tip)
+            ids=ID.findall(tip.name)
+            require(len(ids)==2 and ids[0]==tid and ids[1]!=tid and ids[1] not in chain,
+                    '续聊分段编号异常，未覆盖。')
+            key=ids[1]
+            with stream(tip) as f:
+                raw,obj=header(f,tid)
+            base=obj['payload'].get('history_base')
+            if not base and not chain:return {}
+            require(base and ID.fullmatch(base['thread_id']) and base['end_byte_offset']>0,
+                    '无法确认续聊分段的起点。')
+            state=db.execute('SELECT next_rollout_byte_offset,next_rollout_ordinal FROM '
+                             'thread_history_projection_state WHERE thread_id=?',(key,)).fetchone()
+            require(state and state[0]>=len(raw) and state[1]>base['end_ordinal_exclusive']
+                    and (tip.suffix=='.zst' or state[0]==tip.stat().st_size),
+                    '续聊分段还未完成保存，请稍后重试。')
+            chain[key]=(tip,base,state[0],len(raw))
+            parent=base['thread_id']
+            if parent==tid:break
+            matches=[p for p in catalog if ID.findall(p.name)==[tid,parent]]
+            require(len(matches)==1,'找不到唯一的上游续聊分段。')
+            tip=matches[0]
+    parent=root
+    start=0
+    for part,base,_,_ in reversed(chain.values()):
+        with stream(parent) as f:
+            raw,obj=header(f,tid)
+            if parent==root:
+                start=(obj['payload'].get('history_base') or {}).get('end_ordinal_exclusive',0)
+            offset=base['end_byte_offset']
+            ordinal=base['end_ordinal_exclusive']
+            require(offset>=len(raw) and ordinal>start,'续聊起点无效，未覆盖。')
+            # Count complete records up to the precise fork boundary.
+            remaining=offset-len(raw)
+            lines=1
+            while remaining:
+                chunk=f.read(min(BLOCK,remaining))
+                require(chunk,'续聊分段缺少上游消息，未覆盖。')
+                lines+=chunk.count(b'\n')
+                remaining-=len(chunk)
+                if not remaining:require(chunk.endswith(b'\n'),'续聊起点不在消息边界，未覆盖。')
+            require(start+lines==ordinal,'续聊分段与上游消息序号不符，未覆盖。')
+            start=ordinal
+            parent=part
+    return dict(reversed(chain.items()))
+
+
+def settings_suffix(short,long,tid):
+    # Opening an old conversation may append settings without a user turn.
+    with stream(short) as a,stream(long) as b:
+        header(a,tid);header(b,tid)
+        while chunk:=a.read(BLOCK):
+            if chunk!=b.read(len(chunk)):return False
+        for line in b:
+            item=json.loads(line)
+            if item.get('type')!='event_msg' or item['payload'].get('type')!='thread_settings_applied':
+                return False
+    return True
+
+
+def plan_segments(source,dest,src,dst,tips,manifest,fromkey,tokey,omit,cutoff):
+    pending=[];owners={};links={};cache={}
+    def catalog(home,tid):
+        if home not in cache:cache[home]=files(home)
+        return cache[home].get(tid,[])
+    for tid in (src.keys() & (tips[0].keys() | tips[1].keys())) - omit:
+        row=src[tid];old=dst.get(tid)
+        prior=manifest.get(tid,{})
+        if not old and tokey in prior:continue
+        # Leave dormant, pre-existing migrations alone until used again.
+        if old and prior and max(row['updated_at'] or 0,old['updated_at'] or 0)<cutoff:
+            if tid in tips[1]:omit.add(tid)
+            continue
+        chains=[]
+        for home,r,paths in ((source,row,tips[0]),(dest,old,tips[1])):
+            tip=paths.get(tid)
+            if tip and tip!=physical(home,r):
+                chains.append(active_chain(home,tid,tip,catalog(home,tid),physical(home,r)))
+            else:chains.append({})
+        left,right=chains
+        if not left and not right:continue
+        n=min(len(left),len(right))
+        require(list(left)[:n]==list(right)[:n],'同一对话有两条不同的续聊分支，已保留两边。')
+        if old:
+            a=physical(source,row);b=physical(dest,old)
+            va=version(a,tid,row,prior.get(fromkey));vb=version(b,tid,old,prior.get(tokey))
+            if va['sha']!=vb['sha']:
+                if va['bytes']>vb['bytes']:
+                    require((not right and prefix(b,a,tid)) or settings_suffix(b,a,tid),
+                            '续聊前的记录有冲突，未覆盖。')
+                else:
+                    require((not left and prefix(a,b,tid)) or settings_suffix(a,b,tid),
+                            '目标环境也有新消息，未覆盖。')
+        if len(right)>len(left):
+            # A stale parent must never make the newer local branch disappear.
+            if left:
+                last=next(reversed(left))
+                require(settings_suffix(right[last][0],left[last][0],tid) or
+                        prefix(left[last][0],right[last][0],tid),'续聊记录已分叉，未覆盖。')
+            omit.add(tid)
+            continue
+        extra=[]
+        for key,(p,base,size,head) in left.items():
+            require(key not in src and key not in dst and key not in owners and key not in manifest,
+                    '续聊分段与独立对话编号冲突，未覆盖。')
+            v=version(p,tid,None)
+            require(v['bytes']+head==size,'续聊分段与分页进度不符。')
+            existing=None;local=None
+            if key in right:
+                existing,other,_,oldhead=right[key]
+                require(base==other and head==oldhead,'续聊起点不一致，未覆盖。')
+                local=version(existing,tid,None)
+                rel=existing.relative_to(dest)
+                if v['sha']==local['sha']:continue
+                if local['bytes']>v['bytes'] and prefix(p,existing,tid):
+                    if key==next(reversed(left)):omit.add(tid)
+                    else:require(settings_suffix(p,existing,tid),'上游分段也有新消息，未覆盖。')
+                    continue
+                require(v['bytes']>local['bytes'] and prefix(existing,p,tid),
+                        '两边的续聊分段都有独立更新，已保留两边。')
+            else:
+                rel=relative(p,source,row['archived'])
+                require(not checkpath(dest/rel).exists() and not any(
+                    ID.findall(f.name)==[tid,key] for f in catalog(dest,tid)),
+                    '发现未登记的重复续聊分段，请先核对。')
+                if (dest/HISTORY).exists():
+                    with closing(dbopen(dest/HISTORY)) as db:
+                        require(not any(db.execute(f'SELECT 1 FROM {table} WHERE thread_id=? LIMIT 1',
+                            (key,)).fetchone() for table in PAGES),'目标已有独立分页记录，未覆盖。')
+            with closing(dbopen(source/HISTORY)) as db:
+                turns={r[0] for r in db.execute('SELECT turn_id FROM thread_turns WHERE thread_id=?',(key,))}
+                end=db.execute('SELECT next_rollout_ordinal FROM thread_history_projection_state '
+                               'WHERE thread_id=?',(key,)).fetchone()[0]
+            ordinal=base['end_ordinal_exclusive']
+            with stream(p) as f:
+                for line in f:
+                    ordinal+=1
+                    if b'"turn_id"' in line:
+                        event=json.loads(line).get('payload')
+                        if isinstance(event,dict):turns.discard(event.get('turn_id'))
+            require(not turns and ordinal==end,'续聊消息与分页索引不匹配，未覆盖。')
+            extra.append((key,p,existing,rel,v,local,True))
+            owners[key]=tid
+        if tid in omit:continue
+        pending.extend(extra)
+        last=next(reversed(left))
+        links[tid]=right[last][0].relative_to(dest) if last in right else extra[-1][3]
+    return pending,owners,links
+
+
 def backup(db,file):
     with closing(sqlite3.connect(file)) as other:
         db.backup(other)
@@ -363,10 +519,20 @@ def pull_history(source,dest,store,tokey,provider,model,quiet,omit=()):
     require((source/HISTORY).is_file() and (dest/STATE).is_file(),'缺少分页库或目标历史索引。')
     with closing(dbopen(dest/STATE)) as dstdb:
         dst=rows(dstdb)
+    # Keep the original active path before canonical resolves its base file.
+    tips=[{t:physical(home,r) for t,r in records.items()
+           if len(ID.findall(Path(r['rollout_path']).name))==2 and t not in omit}
+          for home,records in ((source,src),(dest,dst))]
     canonical(source,src,manifest,fromkey)
     canonical(dest,dst,manifest,tokey)
-    pending,page_only=plan(source,dest,src,dst,manifest,fromkey,tokey,set(omit))
-    count=sum(t in src for t,*_ in pending)
+    omit=set(omit)
+    enabled=checkpath(store/'enabled')
+    cutoff=int(enabled.stat().st_mtime) if enabled.is_file() else 0
+    extra,owners,links=plan_segments(source,dest,src,dst,tips,manifest,fromkey,tokey,omit,cutoff)
+    pending,page_only=plan(source,dest,src,dst,manifest,fromkey,tokey,omit)
+    pending.extend(extra)
+    changed={owners.get(t,t) for t,*_ in pending}
+    count=len(changed & src.keys())
     if not pending:return 0
     needed=sum(p.stat().st_size for _,p,_,_,_,_,_ in pending)
     require(shutil.disk_usage(dest).free>needed+(source/HISTORY).stat().st_size+256*BLOCK,
@@ -379,8 +545,9 @@ def pull_history(source,dest,store,tokey,provider,model,quiet,omit=()):
     for tid,path,existing,rel,current,local,content in pending:
         if content or dest/rel!=existing:
             out=staged/(tid+rel.suffix)
-            export_file(path,out,tid,provider,existing)
-            require(version(out,tid,src.get(tid))['sha']==current['sha'],'历史复制校验失败。')
+            identity=owners.get(tid,tid)
+            export_file(path,out,identity,provider,existing)
+            require(version(out,identity,src.get(tid))['sha']==current['sha'],'历史复制校验失败。')
             moves.append((existing,out,dest/rel))
     require(quiet(),'同步期间客户端已启动，未切换历史。')
     for _,path,existing,_,current,local,_ in pending:
@@ -414,6 +581,15 @@ def pull_history(source,dest,store,tokey,provider,model,quiet,omit=()):
                 if tid in src:
                     write_row(db,src[tid],dst.get(tid),rel,dest,provider,model,content)
                 elif content:pages(db,tid)
+            for tid in links.keys() & changed:
+                # Attach the active segment to the same sidebar row. Its own
+                # projection stays keyed by the second UUID, just as in Codex.
+                active=dest/links[tid]
+                fields={'rollout_path':str(active.with_suffix('') if active.suffix=='.zst' else active)}
+                if tid in owners.values():
+                    fields.update({k:src[tid][k] for k in CONTENT})
+                db.execute('UPDATE main.threads SET '+','.join(k+'=?' for k in fields)+' WHERE id=?',
+                           (*fields.values(),tid))
             require(quiet(),'检测到客户端正在启动，已停止。')
             for old,tmp,final in moves:
                 final.parent.mkdir(parents=True,exist_ok=True)
@@ -424,6 +600,7 @@ def pull_history(source,dest,store,tokey,provider,model,quiet,omit=()):
                 tmp.rename(final)
             for tid,path,existing,rel,current,local,content in pending:
                 require(stamp(path)==current['stat'],'源文件发生变化，已停止。')
+                if tid in owners:continue
                 mirror=dict(current,stat=stamp(dest/rel))
                 manifest[tid]={fromkey:current,tokey:mirror}
             info.update(target=tokey,count=count,at=datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S'))

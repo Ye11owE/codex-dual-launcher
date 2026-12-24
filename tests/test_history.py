@@ -59,6 +59,102 @@ class HistoryTests(unittest.TestCase):
     def pull(self,blue=True):
         return hs.synchronize(self.a if blue else self.b,self.b if blue else self.a,self.store,
                 'relay' if blue else 'official','custom' if blue else 'openai','model',lambda:True)
+    def split(self,home,root,parent,ordinal=0):
+        child=str(uuid.uuid4())
+        segment=root.with_name(self.file.stem+'_'+child+'.jsonl')
+        base=dict(thread_id=parent,end_byte_offset=root.stat().st_size,
+                  end_ordinal_exclusive=ordinal+len(root.read_bytes().splitlines()))
+        head={'type':'session_meta','payload':{'id':self.tid,'model_provider':'custom',
+               'history_base':base}}
+        segment.write_bytes(json.dumps(head).encode()+b'\n'+
+            json.dumps({'payload':{'turn_id':child}}).encode()+b'\n')
+        with closing(hs.dbopen(home/hs.HISTORY,'rw')) as db:
+            db.execute('insert into thread_turns values(?,?)',(child,child))
+            db.execute('insert into thread_items values(?,?)',(child,child))
+            db.execute('insert into thread_history_projection_state values(?,?,?)',
+                       (child,segment.stat().st_size,base['end_ordinal_exclusive']+2))
+            db.commit()
+        with closing(hs.dbopen(home/hs.STATE,'rw')) as db:
+            db.execute('update threads set rollout_path=?,updated_at=999 where id=?',(str(segment),self.tid))
+            db.commit()
+        return child,segment
+
+    def ready_split(self):
+        with closing(hs.dbopen(self.a/hs.HISTORY,'rw')) as db:
+            db.execute('alter table thread_history_projection_state add column next_rollout_ordinal int')
+            db.execute('insert into thread_history_projection_state values(?,?,?)',
+                       (self.tid,self.file.stat().st_size,2))
+            db.commit()
+        self.pull()
+        return self.split(self.b,self.peer,self.tid)
+
+    def test_resume_split_after_settings_only(self):
+        key,part=self.ready_split()
+        with self.file.open('ab') as f:
+            f.write(b'{"type":"event_msg","payload":{"type":"thread_settings_applied"}}\n')
+        with closing(hs.dbopen(self.a/hs.HISTORY,'rw')) as db:
+            db.execute('update thread_history_projection_state set next_rollout_byte_offset=?,'
+                       'next_rollout_ordinal=3 where thread_id=?',(self.file.stat().st_size,self.tid))
+            db.commit()
+        self.assertEqual(self.pull(),0)
+        self.assertEqual(self.pull(False),1)
+        with closing(hs.dbopen(self.a/hs.STATE)) as db:
+            row=hs.rows(db)[self.tid]
+            self.assertEqual(Path(row['rollout_path']).name,part.name)
+            self.assertEqual(row['updated_at'],999)
+            self.assertEqual(row['creator_account_id'],'local')
+        with closing(hs.dbopen(self.a/hs.HISTORY)) as db:
+            for table in hs.PAGES:
+                self.assertEqual(db.execute('select count(*) from '+table+' where thread_id=?',(key,)).fetchone()[0],1)
+        self.assertEqual(self.pull(False),0)
+        self.pull()
+        with closing(hs.dbopen(self.b/hs.STATE)) as db:
+            self.assertEqual(hs.physical(self.b,hs.rows(db)[self.tid]),part)
+
+    def test_nested_split_and_new_turn(self):
+        key,part=self.ready_split()
+        child,tip=self.split(self.b,part,key,2)
+        self.assertEqual(self.pull(False),1)
+        self.assertTrue(self.file.with_name(part.name).exists())
+        self.assertEqual(self.pull(False),0)
+        with tip.open('ab') as f:f.write(b'{"payload":{"turn_id":"new"}}\n')
+        with closing(hs.dbopen(self.b/hs.HISTORY,'rw')) as db:
+            db.execute('insert into thread_turns values(?,?)',(child,'new'))
+            db.execute('update thread_history_projection_state set next_rollout_byte_offset=?,'
+                       'next_rollout_ordinal=7 where thread_id=?',(tip.stat().st_size,child))
+            db.commit()
+        self.assertEqual(self.pull(False),1)
+        self.assertTrue(self.file.with_name(tip.name).read_bytes().endswith(b'{"payload":{"turn_id":"new"}}\n'))
+        self.assertEqual(self.pull(),0)
+
+    def test_split_rejects_independent_update(self):
+        self.ready_split()
+        with self.file.open('ab') as f:f.write(b'{"type":"response_item","payload":{"role":"user"}}\n')
+        before=self.file.read_bytes()
+        for blue in (True,False):self.assertRaises(hs.HistoryError,self.pull,blue)
+        self.assertEqual(before,self.file.read_bytes())
+
+    def test_split_missing_page(self):
+        key,part=self.ready_split()
+        with closing(hs.dbopen(self.b/hs.HISTORY,'rw')) as db:
+            db.execute('delete from thread_history_projection_state where thread_id=?',(key,))
+            db.commit()
+        self.assertRaises(hs.HistoryError,self.pull,False)
+        self.assertFalse(self.file.with_name(part.name).exists())
+
+    def test_split_unrelated_pages(self):
+        key,part=self.ready_split()
+        with closing(hs.dbopen(self.b/hs.HISTORY,'rw')) as db:
+            db.execute('update thread_turns set turn_id=? where thread_id=?',('unrelated',key))
+            db.commit()
+        self.assertRaises(hs.HistoryError,self.pull,False)
+        self.assertFalse(self.file.with_name(part.name).exists())
+
+    def test_split_two_tips(self):
+        self.ready_split()
+        self.split(self.a,self.file,self.tid)
+        for blue in (True,False):self.assertRaises(hs.HistoryError,self.pull,blue)
+
     def test_roundtrip(self):
         self.assertEqual(self.pull(),1)
         self.assertEqual(self.pull(),0)

@@ -374,19 +374,46 @@ Invoke-CommandInDesktopPackage -PackageFamilyName $p.PackageFamilyName -AppId Ap
 ''',env)
 
 
+def package_role(exe, args):
+    # The Store can move the same package to a different volume. Some builds
+    # ship Codex.exe for both Electron and the CLI; the directory matters.
+    desktop=exe.parent.name.lower()=='app'
+    app=exe.parent if desktop else exe.parent.parent
+    if (app.name.lower()!='app' or not app.parent.match('OpenAI.Codex_*__2p2nqsd0c76g0')
+            or app.parent.parent.name.lower()!='windowsapps'):
+        return 'other'
+    if desktop and exe.name.lower() in ('chatgpt.exe','codex.exe'):
+        return 'helper' if any(x.startswith('--type=') for x in args) else 'desktop'
+    if exe.name.lower()=='codex.exe' and exe.parent.name.lower()=='resources':
+        return 'server' if 'app-server' in args else 'aux'
+    return 'other'
+
+
+def registered_process(pid):
+    # Validate the OS package identity before executing the login probe
+    # from a non-default WindowsApps volume.
+    kernel=ctypes.WinDLL('kernel32',use_last_error=True)
+    kernel.OpenProcess.restype=ctypes.c_void_p
+    handle=ctypes.c_void_p(kernel.OpenProcess(0x1000,False,pid))
+    if not handle:return False
+    try:
+        size=ctypes.c_ulong(256);buf=ctypes.create_unicode_buffer(size.value)
+        return (kernel.GetPackageFamilyName(handle,ctypes.byref(size),buf)==0
+                and buf.value=='OpenAI.Codex_2p2nqsd0c76g0')
+    finally:kernel.CloseHandle(handle)
+
+
 def server_exe():
     for pid,name in inventory().items():
         if name!='codex.exe':continue
         try:
             p=psutil.Process(pid)
             exe=Path(p.exe())
-            packages=Path(os.environ['ProgramFiles'])/'WindowsApps'
-            if (exe.name.lower()=='codex.exe' and exe.parent.parent.parent.parent==packages
-                    and exe.parent.parent.parent.match('OpenAI.Codex_*__2p2nqsd0c76g0')
-                    and exe.parent.name.lower()=='resources' and exe.parent.parent.name.lower()=='app'
-                    and 'app-server' in p.cmdline()):
+            if (package_role(exe,p.cmdline())=='server'
+                    and (exe.parent.parent.parent.parent==Path(os.environ['ProgramFiles'])/'WindowsApps'
+                         or registered_process(pid)) and p.is_running()):
                 return exe
-        except (psutil.NoSuchProcess,psutil.AccessDenied):continue
+        except SCAN_ERRORS:continue
 
 
 def login_state(mode):
@@ -411,8 +438,11 @@ def main_windows(pids):
     def visit(hwnd,_):
         try:
             pid=win32process.GetWindowThreadProcessId(hwnd)[1]
-            if (pid in pids and win32gui.IsWindowVisible(hwnd) and not win32gui.GetWindow(hwnd,4)
-                    and not win32gui.GetWindowLong(hwnd,-20) & 0x80):  # GW_OWNER, WS_EX_TOOLWINDOW
+            if pid not in pids or not win32gui.IsWindowVisible(hwnd):return True
+            style=win32gui.GetWindowLong(hwnd,-20)
+            # A taskbar window can have a hidden owner. Ignore floating palettes
+            # and dialogs unless Windows explicitly treats them as app windows.
+            if not style & 0x80 and (not win32gui.GetWindow(hwnd,4) or style & 0x40000):
                 result.setdefault(pid,hwnd)
         except pywintypes.error:pass  # Window closed during enumeration.
         return True
@@ -421,29 +451,55 @@ def main_windows(pids):
     return result
 
 
+def local_path(value):
+    return Path(value.strip('"').removeprefix('\\\\?\\'))
+
+
+def client_profile(env,args,desktop):
+    # Environment keys are case insensitive on Windows. Do not infer an
+    # account from a window caption or the manager that happens to be open.
+    env={k.upper():v for k,v in env.items()}
+    home=local_path(env['CODEX_HOME']) if env.get('CODEX_HOME') else OFF
+    key='relay' if home==RELAY else 'official' if home==OFF else 'unknown'
+    if desktop:
+        ui=env.get('CODEX_ELECTRON_USER_DATA_PATH')
+        paths=[]
+        for i,arg in enumerate(args):
+            if arg.lower().startswith('--user-data-dir='):
+                paths.append(local_path(arg.split('=',1)[1]))
+            elif arg.lower()=='--user-data-dir':
+                if i+1==len(args):return 'unknown'
+                paths.append(local_path(args[i+1]))
+        if key=='relay' and (not ui or local_path(ui)!=UI or not paths or any(p!=UI for p in paths)):
+            return 'unknown'
+        if key=='official' and (ui or paths):
+            # A default Electron data directory can be explicit in newer builds.
+            roaming=Path(os.environ['APPDATA'])
+            defaults={roaming/'Codex',roaming/'ChatGPT'}
+            if ui:paths.append(local_path(ui))
+            if len(set(paths))>1 or any(p not in defaults for p in paths):return 'unknown'
+    return key
+
+
 def inspect_client(pid,name,hwnd):
     proc=psutil.Process(pid)
-    exe=Path(proc.exe())
+    exe=local_path(proc.exe())
     if exe.name.lower()!=name:raise ValueError('process changed')
     args=proc.cmdline()
-    desktop=name=='chatgpt.exe'
-    app=exe.parent if desktop else exe.parent.parent
-    packaged=(app.name.lower()=='app' and app.parent.match('OpenAI.Codex_*__2p2nqsd0c76g0')
-              and app.parent.parent==Path(os.environ['ProgramFiles'])/'WindowsApps'
-              and (desktop or exe.parent.name.lower()=='resources'))
-    if desktop and packaged and any(x.startswith('--type=') for x in args):return None
-    role=('desktop' if desktop else 'server' if 'app-server' in args else 'aux') if packaged else 'other'
-    env=proc.environ()
-    home=Path(env.get('CODEX_HOME') or OFF)
-    key='relay' if home==RELAY else 'official' if home==OFF else 'unknown'
-    if not packaged:key='unknown'
-    if role=='desktop':
-        ui=env.get('CODEX_ELECTRON_USER_DATA_PATH')
-        paths=[Path(x.split('=',1)[1]) for x in args if x.startswith('--user-data-dir=')]
-        if '--user-data-dir' in args:key='unknown'
-        if key=='relay' and (Path(ui or '.')!=UI or paths!=[UI]):key='unknown'
-        if key=='official' and (ui or paths):key='unknown'
+    role=package_role(exe,args)
+    if role=='helper':return None
+    if role=='other':
+        # A standalone CLI can coexist with a healthy desktop. It still
+        # blocks any write or new launch; never use it to verify a profile.
+        if name=='codex.exe' and not hwnd and 'app-server' not in args:
+            return 'unknown','cli',None
+        return 'unknown',role,None
+    if (exe.parent if role=='desktop' else exe.parent.parent).parent.parent!=Path(os.environ['ProgramFiles'])/'WindowsApps':
+        if not registered_process(pid):return 'unknown','other',None
+    key=client_profile(proc.environ(),args,role=='desktop')
     target=None
+    if role=='server' and win32ts.ProcessIdToSessionId(pid)!=win32ts.ProcessIdToSessionId(os.getpid()):
+        return 'unknown','foreign',None
     if role=='desktop' and hwnd and key in TITLES:
         if win32ts.ProcessIdToSessionId(pid)==win32ts.ProcessIdToSessionId(os.getpid()):
             target={'pid':pid,'hwnd':hwnd,'born':round(proc.create_time()*1000)}
@@ -456,9 +512,11 @@ def runtime_snapshot():
     active=active_apps(processes)
     clients={pid:n for pid,n in processes.items() if APP_NAMES[n]==CLIENT}
     handles=main_windows(clients) if clients else {}
-    windows={};roles=set();profiles=set();rows=[];helpers=[]
+    windows={};roles=set();profiles=set();rows=[];helpers=[];servers=set()
+    visible=False;ambiguous=False
     labels={'server':'后端服务','desktop':'后台客户端','aux':'辅助进程 / CLI',
-            'other':'独立程序 / CLI','unreadable':'无法读取或正在退出'}
+            'other':'其他安装位置 / CLI','unreadable':'权限不足或正在退出',
+            'cli':'独立 CLI','foreign':'其他 Windows 会话'}
     for pid,name in clients.items():
         try:item=inspect_client(pid,name,handles.get(pid))
         except SCAN_ERRORS:item=('unknown','unreadable',None)
@@ -466,8 +524,13 @@ def runtime_snapshot():
             helpers.append(pid);continue
         key,role,target=item
         roles.add(role);profiles.add(key)
+        if key=='unknown' and role!='cli':ambiguous=True
+        if role=='server':servers.add(key)
         if target:windows.setdefault(key,target)
-        label='可见窗口' if target else labels[role]
+        shown=bool(handles.get(pid)) and role not in ('server','aux')
+        visible|=shown
+        label='可见窗口' if target else ('窗口已打开 · ' if shown else '')+labels[role]
+        if key=='unknown' and role=='desktop':label='窗口已打开 · 目录参数待核对' if shown else '后台客户端 · 目录参数待核对'
         rows.append(f'{TITLES.get(key,"目录待确认")}  ·  {label}  ·  {name}  PID {pid}')
     if helpers and not rows:
         profiles.add('unknown')
@@ -475,32 +538,44 @@ def runtime_snapshot():
     if {'official','relay'}<=profiles:current='mixed'
     elif len(profiles)==1:current=next(iter(profiles))
     else:current='unknown' if clients else ''
-    complete=current in windows and 'server' in roles and 'desktop' in roles
-    activity=[TITLES[k]+'有窗口' for k in windows]
+    paired=windows.keys() & servers
+    complete=current in paired
+    verified=next(iter(paired)) if len(paired)==1 and current!='mixed' and not ambiguous else ''
+    activity=[TITLES[k]+('运行中' if k in paired else '有窗口') for k in windows]
     activity.extend(TITLES[k]+'仅后台' for k in TITLES if k in profiles and k not in windows)
-    if 'unknown' in profiles:activity.append('有进程待确认')
-    if windows and 'server' not in roles:activity.append('后端待确认')
-    return active,{'current':current,'complete':complete,'windows':windows,
-                   'transient':'unreadable' in roles or not rows,
+    if visible and not windows:activity.append('检测到桌面窗口')
+    if 'cli' in roles:activity.append('另有独立 CLI')
+    if ambiguous or (helpers and not roles):activity.append('有进程待确认')
+    if windows and not paired:activity.append('同目录后端待确认')
+    return active,{'current':current,'complete':complete,'windows':windows,'visible':visible,
+                   'paired':sorted(paired),'verified':verified,'transient':'unreadable' in roles or not rows or not current,
                    'activity':'   ·   '.join(activity),'processes':'\n'.join(rows)}
 
 
 def verify(mode):
     _,snapshot=runtime_snapshot()
-    if snapshot['current']=='unknown' and snapshot['transient']:return 'waiting'
+    if snapshot.get('verified')==mode:return 'ok'
+    if snapshot['current']=='unknown' and (snapshot['transient'] or mode in snapshot['windows']):
+        return 'waiting'
     if snapshot['current'] and snapshot['current']!=mode:return 'mismatch'
     return 'ok' if snapshot['complete'] else 'waiting'
 
 
 def confirm_launch(mode, progress=None):
     if progress:progress('正在核对客户端、线路和登录状态…')
-    for _ in range(100):
+    last=''
+    for attempt in range(100):
         time.sleep(.6)
         result=verify(mode)
         if result=='mismatch':break
-        if result!='ok':continue
+        if result!='ok':
+            if progress and attempt%5==4:
+                _,snapshot=runtime_snapshot()
+                note=snapshot['activity'] or '等待桌面窗口出现…'
+                if note!=last:progress(note);last=note
+            continue
         state=login_state(mode)
-        check(verify(mode)=='ok','核对期间客户端已重启或退出。请运行「检查状态」。')
+        check(verify(mode)=='ok','核对期间客户端已重启或退出。请打开「详细检查」。')
         check(('Cockpit Tools' if mode=='relay' else 'CC Switch') not in running(),
               '另一管理器已经启动，请先退出并检查状态。')
         if mode=='official':
@@ -509,17 +584,20 @@ def confirm_launch(mode, progress=None):
                 box('绿色 · 已打开官方目录，但未确认 ChatGPT 登录。\n\n请先退出 Codex，在 Cockpit 选择已授权的官方账号。如果授权已失效，请在 Cockpit 重新授权。切号后若未自动打开，再选择官方订阅。',48)
         else:
             validate_relay()
-            check(state=='无','蓝色 · 无法确认中转目录没有官方登录。请先不要发送消息，运行「检查状态」。')
-            if not progress:box('蓝色 · 第三方中转\n\n客户端和后端均在 .codex-relay，未检测到官方登录，配置与 CC Switch 当前卡一致。\n\n切卡后请退出客户端，再选择第三方中转。若看到官方邮箱，请先运行「检查状态」。')
+            check(state=='无','蓝色 · 无法确认中转目录没有官方登录。请先不要发送消息，打开「详细检查」。')
+            if not progress:box('蓝色 · 第三方中转\n\n客户端和后端均在 .codex-relay，未检测到官方登录，配置与 CC Switch 当前卡一致。\n\n切卡后请退出客户端，再选择第三方中转。若看到官方邮箱，请先打开「详细检查」。')
         return
-    raise Stop('未确认客户端和后端都使用了所选目录。请先不要发消息，完全退出并运行「检查状态」。不会尝试启动第二个实例。')
+    _,snapshot=runtime_snapshot()
+    detail=snapshot['activity'] or '尚未检测到 Codex 进程'
+    raise Stop(detail+'。未确认窗口和后端都使用所选目录。请在「详细检查」核对后再发消息，不会重复启动。')
 
 
 SYNC_DIR=STATE/'HistorySync'
 
 def require_idle():
     guard()
-    check(not running(), '请先保存任务并完全退出 Codex、命令行、Cockpit Tools 和 CC Switch，包括系统托盘。')
+    busy=running()
+    check(not busy,'请先保存任务并完全退出 '+'、'.join(sorted(busy))+'，包括系统托盘。')
     check(not (STATE/'restored').exists(), '已恢复旧配置，请勿在原备份上再次迁移。')
     check(not (SYNC_DIR/'sync-pending.json').exists(), '检测到未完成的历史同步，请先检查恢复记录。')
 
@@ -532,7 +610,7 @@ def history_module():
 
 
 def set_history(enable, confirm):
-    # Called under the operation mutex by both the dashboard and the menu.
+    # Called under the operation mutex.
     flag = SYNC_DIR/'enabled'
     paused = SYNC_DIR/'paused'
     def validate():
@@ -590,14 +668,15 @@ def manager_paths():
     result={key:Path(data[key]) for key in TITLES}
     for key,exe in result.items():
         check(exe.is_absolute() and exe.name.lower()==MANAGERS[key].name.lower() and exe.is_file(),
-              '管理器路径已变化，请运行 manage.cmd 重新选择。')
+              '管理器路径已变化，请在「工具 → 环境设置」重新选择。')
     return result
 
 
 def launch(mode, progress=None):
     if progress:progress('正在检查配置和运行环境…')
-    guard();validate_cc()
-    check((STATE/'ready').is_file(),'请先运行 manage.cmd 完成迁移。')
+    guard()
+    check((STATE/'ready').is_file(),'请先在「环境设置」完成迁移。')
+    validate_cc()
     check(not (SYNC_DIR/'sync-pending.json').exists(),'请先检查未完成的同步记录。')
     if progress:
         check(not blockers(mode,running()),'运行状态已变化，请刷新后重新选择。')
@@ -625,9 +704,8 @@ def launch(mode, progress=None):
     active=running()
     check(manager in active, f'{manager} 未能启动，请检查后重试。')
     check(not (active-{manager,CLIENT}),'检测到其他管理器，已暂停启动。')
-    if mode=='official' and CLIENT in active:
+    if CLIENT in active:
         return confirm_launch(mode,progress)
-    check(CLIENT not in active,'客户端已启动，本次不重复启动。')
     if mode=='relay':
         while True:
             try:
@@ -662,7 +740,7 @@ def status():
         try:fn();lines.append(name+'：正常')
         except Stop as ex:lines.append(name+'：'+str(ex))
         except Exception:lines.append(name+'：待检查')
-    lines.append('官方迁移：'+('已回退' if (STATE/'restored').exists() else '已完成' if (STATE/'ready').exists() else '等待运行 manage.cmd'))
+    lines.append('官方迁移：'+('已回退' if (STATE/'restored').exists() else '已完成' if (STATE/'ready').exists() else '等待首次配置'))
     try:lines.append('Cockpit 自动切号：'+switch_status())
     except (OSError,ValueError):lines.append('未检测到可用的 Cockpit 配置。')
     if '中转配置与当前卡：正常' in lines and readt(RC).get('features',{}).get('prefer_mxc') is True:
@@ -675,7 +753,11 @@ def status():
         if snapshot['complete']:
             lines.insert(0,'本地登录缓存：'+login_state(mode)+'（不验证远端授权或计费）')
         else:
-            lines.insert(0,'两个目录均有进程。' if mode=='mixed' else '窗口和后端尚未全部确认。')
+            if mode=='mixed':lines.insert(0,'两个目录均有进程。')
+            elif snapshot['verified']:lines.insert(0,'窗口和后端已匹配。切换前请先退出独立命令行。')
+            elif snapshot['paired']:lines.insert(0,'窗口和后端已匹配，还有其他进程待核对。')
+            elif snapshot['visible']:lines.insert(0,'已检测到窗口，尚未完全核实窗口与后端所在目录。')
+            else:lines.insert(0,'已检测到后台进程，未发现可返回的主窗口。')
             lines.insert(1,'请先保存任务，从托盘退出客户端并结束独立命令行任务，再切换环境。')
     return '\n'.join(lines)
 
@@ -689,7 +771,8 @@ def panel_snapshot():
         record=readj(SYNC_DIR/'history.json')
         last=record['at'][:16]+'  ·  '+TITLES[record['target']]
     result={**snapshot,'sync':sync,'last':last,'ready':(STATE/'ready').is_file(),
-            'restored':(STATE/'restored').exists(),'busy':bool(active)}
+            'restored':(STATE/'restored').exists(),'busy':bool(active),
+            'canRestore':statefile('cc').is_file(),'active':'、'.join(sorted(active))}
     for key in TITLES:
         result[key]='、'.join('Codex' if n.startswith('Codex /') else n for n in blockers(key,active))
     return result
@@ -724,7 +807,7 @@ def main():
             set_history(mode=='panel-sync-on', lambda prompt: box(prompt,4|48|256)==6)
             print(json.dumps(panel_snapshot()),flush=True)
         elif mode in ('panel-official','panel-relay'):
-            check((STATE/'ready').is_file(),'双环境尚未完成首次设置，请运行 manage.cmd。')
+            check((STATE/'ready').is_file(),'双环境尚未完成首次设置，请打开「环境设置」。')
             launch(mode[6:],report)
             print(json.dumps({'done':True}),flush=True)
         elif mode in TITLES:launch(mode)

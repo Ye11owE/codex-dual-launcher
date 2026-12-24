@@ -19,6 +19,7 @@
    <DrawingBrush.Drawing><GeometryDrawing Geometry="M 0 45 C 40 45 35 0 75 0 L 112 0 M 0 51 C 43 51 38 6 78 6 L 112 6 M 0 57 C 46 57 41 12 81 12 L 112 12 M 0 63 C 49 63 44 18 84 18 L 112 18 M 0 69 C 52 69 47 24 87 24 L 112 24 M 0 75 C 55 75 50 30 90 30 L 112 30 M 0 81 C 58 81 53 36 93 36 L 112 36"><GeometryDrawing.Pen><Pen Brush="White" Thickness="1.5"/></GeometryDrawing.Pen></GeometryDrawing></DrawingBrush.Drawing>
   </DrawingBrush>
  </Window.Resources>
+ <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
  <Grid x:Name="Shell" Margin="28,24,28,21">
   <StackPanel x:Name="Dashboard">
    <DockPanel Margin="0,0,0,21">
@@ -65,6 +66,7 @@
     </StackPanel>
    </Border>
    <Border Margin="0,16,0,0" Background="White" BorderThickness="1" BorderBrush="#DFE6EF" CornerRadius="14" Padding="17,13"><DockPanel>
+    <Button x:Name="SetupNow" DockPanel.Dock="Right" Style="{StaticResource small}" Content="首次设置" Visibility="Collapsed" VerticalAlignment="Center" Background="#D8F2E8" Foreground="#146A57" Margin="8,0,0,0"/>
     <Button x:Name="Details" DockPanel.Dock="Right" Style="{StaticResource small}" Content="详细检查" VerticalAlignment="Center"/>
     <Button x:Name="Cancel" DockPanel.Dock="Right" Style="{StaticResource small}" Content="取消等待" Visibility="Collapsed" VerticalAlignment="Center"/>
     <Grid Width="24" Height="24" Margin="0,0,13,0" VerticalAlignment="Center"><Path x:Name="SyncIcon" Style="{StaticResource line}" Stroke="#536B87" Data="M 3 9 A 9.5 9.5 0 0 1 20 7 L 20 3 M 20 7 H 15 M 21 15 A 9.5 9.5 0 0 1 4 17 L 4 21 M 4 17 H 9"/></Grid>
@@ -92,13 +94,60 @@
     <TextBlock Foreground="#607187" FontSize="12" Margin="0,12,0,0" TextWrapping="Wrap" Text="通过第三方中转续聊时，相关历史、代码和工具输出可能发送给服务商。"/>
    </StackPanel></Border>
    <Border Style="{StaticResource card}" Margin="0,14,0,0"><StackPanel>
-    <TextBlock Text="帮助与维护" FontSize="17" FontWeight="SemiBold"/>
-    <TextBlock Text="管理菜单提供首次配置、路径更新、桌面快捷方式和恢复选项。恢复前请先备份。" Foreground="#52657F" FontSize="13" Margin="0,8,0,15" TextWrapping="Wrap" LineHeight="21"/>
+    <TextBlock Text="环境与维护" FontSize="17" FontWeight="SemiBold"/>
+    <TextBlock Text="管理器换了位置？打开环境设置重新查找。恢复原设置将停用双环境入口。" Foreground="#52657F" FontSize="13" Margin="0,8,0,15" TextWrapping="Wrap" LineHeight="21"/>
     <StackPanel Orientation="Horizontal">
+     <Button x:Name="Maintenance" Style="{StaticResource small}" Content="环境设置" Background="#DCF4EB" Foreground="#146A57" Margin="0,0,10,0"/>
+     <Button x:Name="Shortcut" Style="{StaticResource small}" Content="创建桌面快捷方式" Margin="0,0,10,0"/>
      <Button x:Name="Manual" Style="{StaticResource small}" Content="使用说明" Margin="0,0,10,0"/>
-     <Button x:Name="Maintenance" Style="{StaticResource small}" Content="打开管理菜单"/>
+     <Button x:Name="Restore" Style="{StaticResource small}" Content="恢复原设置" Background="#FCECE9" Foreground="#A0372D"/>
     </StackPanel>
    </StackPanel></Border>
+  </StackPanel>
+  <StackPanel x:Name="Setup" Visibility="Collapsed">
+   <DockPanel Margin="0,0,0,16">
+    <Button x:Name="SetupBack" DockPanel.Dock="Right" Style="{StaticResource small}" Content="返回"/>
+    <Button x:Name="Detect" DockPanel.Dock="Right" Style="{StaticResource small}" Background="Transparent" Content="重新查找" Margin="0,0,6,0" ToolTip="重新读取本机安装信息，重置未保存的路径"/>
+    <TextBlock x:Name="SetupTitle" Text="首次设置" FontWeight="Bold" FontSize="22" VerticalAlignment="Center"/>
+   </DockPanel>
+   <Border Style="{StaticResource card}" Padding="20,17">
+    <StackPanel>
+     <DockPanel>
+      <Ellipse Fill="#08795F" Width="9" Height="9" Margin="0,0,8,0"/>
+      <TextBlock Text="Cockpit Tools" FontSize="16" FontWeight="SemiBold"/>
+      <TextBlock x:Name="CockpitOrigin" Foreground="#146A57" FontSize="12" HorizontalAlignment="Right" VerticalAlignment="Center"/>
+     </DockPanel>
+     <DockPanel Margin="0,9,0,0">
+      <Button x:Name="ChooseCockpit" DockPanel.Dock="Right" Style="{StaticResource small}" Content="浏览…" Margin="9,0,0,0"/>
+      <ComboBox x:Name="CockpitPath" FontSize="13" IsEditable="True" IsTextSearchEnabled="False" Padding="8,5" VerticalContentAlignment="Center" AutomationProperties.Name="Cockpit Tools 程序路径"/>
+     </DockPanel>
+     <Border Background="#E6EAF0" Height="1" Margin="0,17"/>
+     <DockPanel>
+      <Ellipse Fill="#285FCE" Width="9" Height="9" Margin="0,0,8,0"/>
+      <TextBlock Text="CC Switch" FontSize="16" FontWeight="SemiBold"/>
+      <TextBlock x:Name="SwitchOrigin" Foreground="#285FCE" FontSize="12" HorizontalAlignment="Right" VerticalAlignment="Center"/>
+     </DockPanel>
+     <DockPanel Margin="0,9,0,0">
+      <Button x:Name="ChooseSwitch" DockPanel.Dock="Right" Style="{StaticResource small}" Content="浏览…" Margin="9,0,0,0"/>
+      <ComboBox x:Name="SwitchPath" FontSize="13" IsEditable="True" IsTextSearchEnabled="False" Padding="8,5" VerticalContentAlignment="Center" AutomationProperties.Name="CC Switch 程序路径"/>
+     </DockPanel>
+     <TextBlock Text="请核对程序位置。找到多个版本时，可从下拉列表中选择。" Foreground="#64748A" FontSize="12" Margin="0,14,0,0"/>
+    </StackPanel>
+   </Border>
+   <Border Style="{StaticResource card}" Padding="20,15" Margin="0,14,0,0">
+    <StackPanel>
+     <TextBlock x:Name="SetupStep" FontWeight="SemiBold" FontSize="15" Text="迁移前检查"/>
+     <TextBlock x:Name="SetupHelp" TextWrapping="Wrap" Foreground="#52657F" FontSize="13" LineHeight="22" Margin="0,6,0,0"/>
+     <Border x:Name="SetupNotice" CornerRadius="9" Background="#EFF4FA" Padding="12,10" Margin="0,12,0,0">
+      <TextBlock x:Name="SetupStatus" FontSize="13" Foreground="#3E526D" TextWrapping="Wrap" LineHeight="21"/>
+     </Border>
+    </StackPanel>
+   </Border>
+   <DockPanel Margin="0,16,0,0">
+    <Button x:Name="ApplySetup" DockPanel.Dock="Right" Content="确认迁移" MinWidth="118"/>
+    <Button x:Name="CheckSetup" DockPanel.Dock="Right" Content="检查配置" MinWidth="108" Style="{StaticResource small}" Height="42" Margin="0,0,10,0"/>
+    <TextBlock x:Name="SetupLive" VerticalAlignment="Center" TextWrapping="Wrap" Foreground="#52657F" Margin="0,0,12,0" FontSize="12"/>
+   </DockPanel>
   </StackPanel>
   <StackPanel x:Name="Info" Visibility="Collapsed">
    <DockPanel Margin="0,0,0,16"><Button x:Name="Back" DockPanel.Dock="Right" Style="{StaticResource small}" Content="返回"/><TextBlock x:Name="InfoTitle" Text="详细检查" FontWeight="Bold" FontSize="21"/></DockPanel>
@@ -106,4 +155,5 @@
    <TextBlock Foreground="#607187" Text="检查仅在本机执行，不会发送模型请求或显示密钥。" FontSize="12" Margin="0,14,0,0"/>
   </StackPanel>
  </Grid>
+ </ScrollViewer>
 </Window>
